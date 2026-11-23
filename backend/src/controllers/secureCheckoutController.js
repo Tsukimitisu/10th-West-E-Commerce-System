@@ -12,7 +12,7 @@ import { normalizeProductImageUrl } from '../utils/productImages.js';
 import { calculateInternalShippingQuote } from '../services/shipping/internalShipping.js';
 import { MAX_ITEM_QUANTITY, MAX_ITEM_QUANTITY_MESSAGE } from '../constants/commerce.js';
 import { normalizeCheckoutAddress, resolveCheckoutAddress } from '../utils/checkoutAddress.js';
-import { commitCodReservations } from './orderWorkflowController.js';
+import { commitCodReservations, reactivateReleasedReservations } from './orderWorkflowController.js';
 import { calculateEcommercePrice, resolveStoreSellingPrice } from '../services/catalogPricing.js';
 import { hasSetListingSchema, storefrontVisibilitySql } from '../services/setListings.js';
 
@@ -610,7 +610,11 @@ const extractPaymongoEvent = (payload) => {
   const resourceEnvelope = event.data || {};
   const resource = resourceEnvelope?.data || resourceEnvelope;
   const attributes = resource.attributes || {};
-  const attempts = Array.isArray(attributes.payments) ? attributes.payments : [];
+  const intent = attributes.payment_intent?.data || attributes.payment_intent;
+  const attempts = [
+    ...(Array.isArray(attributes.payments) ? attributes.payments : []),
+    ...(Array.isArray(intent?.attributes?.payments) ? intent.attributes.payments : []),
+  ];
   const nestedPaymentEnvelope = attempts.find(item => (item?.data || item)?.attributes?.status === 'paid') || attempts[0];
   const nestedPayment = nestedPaymentEnvelope?.data || nestedPaymentEnvelope;
   const paymentAttributes = nestedPayment?.attributes || attributes;
@@ -671,30 +675,23 @@ const findPaymongoWebhookPayment = async (client, event) => {
 
 const finalizePaidOrder = async (client, payment, event) => {
   let reservations = await client.query(`SELECT * FROM stock_reservations WHERE order_id = $1 AND status = 'active' FOR UPDATE`, [payment.order_id]);
+  const notifyPayment = () => createOrderWorkflowNotification(client, {
+    userId: payment.order_user_id, orderId: payment.order_id,
+    type: 'payment_success', status: 'paid', title: 'Payment received',
+  });
   if (!reservations.rowCount) {
     // Recover orders released by the old local timer without taking stock reserved for other orders.
-    const released = await client.query(`SELECT * FROM stock_reservations WHERE order_id = $1 AND status = 'released' ORDER BY product_id, variant_id FOR UPDATE`, [payment.order_id]);
-    let recoverable = released.rowCount > 0;
-    for (const row of released.rows) {
-      const table = row.variant_id ? 'product_variants' : 'products';
-      const stock = await client.query(`SELECT stock_quantity - reserved_stock AS available FROM ${table} WHERE id = $1 FOR UPDATE`, [row.variant_id || row.product_id]);
-      if (Number(stock.rows[0]?.available ?? 0) < Number(row.quantity)) recoverable = false;
-    }
-    if (!recoverable) {
+    if (!await reactivateReleasedReservations(client, payment.order_id)) {
       // Money received remains Paid even when fulfillment needs a stock review.
       await client.query(`UPDATE payments SET status = 'paid', external_payment_id = COALESCE($2, external_payment_id), paid_at = NOW(), updated_at = NOW() WHERE id = $1`, [payment.id, event.externalPaymentId]);
       await client.query(`UPDATE orders SET payment_status = 'paid', status = 'payment_pending', paid_at = NOW(), payment_reference = COALESCE($2, payment_reference), updated_at = NOW() WHERE id = $1`, [payment.order_id, event.externalPaymentId]);
       await client.query(`INSERT INTO order_status_history (order_id, from_status, to_status, source, note) VALUES ($1,$2,'payment_pending','payment','Payment received; stock reservation unavailable. Manual fulfillment review required.')`, [payment.order_id, payment.order_status]);
       await clearPaidCheckoutCart(client, payment.order_id);
       await writeAuditLog(client, { action: 'payment.paid.stock_review', entityType: 'order', entityId: payment.order_id, afterData: { payment_status: 'paid', fulfillment_review_required: true }, metadata: { payment_id: payment.id, event_id: event.eventId } });
+      await notifyPayment();
       return;
     }
-    for (const row of released.rows) {
-      const table = row.variant_id ? 'product_variants' : 'products';
-      await client.query(`UPDATE ${table} SET reserved_stock = reserved_stock + $1, updated_at = NOW() WHERE id = $2`, [row.quantity, row.variant_id || row.product_id]);
-    }
-    await client.query(`UPDATE stock_reservations SET status = 'active', released_at = NULL WHERE order_id = $1 AND status = 'released'`, [payment.order_id]);
-    reservations = released;
+    reservations = await client.query(`SELECT * FROM stock_reservations WHERE order_id = $1 AND status = 'active' FOR UPDATE`, [payment.order_id]);
   }
   for (const row of reservations.rows) {
     let stock;
@@ -761,6 +758,7 @@ const finalizePaidOrder = async (client, payment, event) => {
       event_type: event.eventType,
     },
   });
+  await notifyPayment();
   console.info('PAYMONGO_PAYMENT_MARKED_PAID', {
     event_id: event.eventId,
     order_id: payment.order_id,
@@ -804,7 +802,7 @@ const reconcilePaymongoPayment = async (client, payment, { expire = false, cance
   const attributes = body.data.attributes || {};
   const intent = attributes.payment_intent?.data || attributes.payment_intent;
   const event = extractPaymongoEvent({ data: { id: `reconcile:${payment.external_checkout_id}`, attributes: {
-    type: 'checkout_session.payment.paid', data: { ...body.data, attributes: { ...attributes, payments: attributes.payments?.length ? attributes.payments : intent?.attributes?.payments } },
+    type: 'checkout_session.payment.paid', data: body.data,
   } } });
   if ((event.orderId && event.orderId !== Number(payment.order_id)) || (event.paymentId && event.paymentId !== Number(payment.id))) throw fail(400, 'PayMongo payment correlation mismatch.');
   if (event.paymentAttributes.status === 'paid') {
@@ -815,8 +813,9 @@ const reconcilePaymongoPayment = async (client, payment, { expire = false, cance
     return 'paid';
   }
   const intentStatus = intent?.attributes?.status;
-  if (['processing', 'pending', 'awaiting_next_action', 'awaiting_payment_method'].includes(intentStatus)) return 'pending';
-  const terminal = attributes.status === 'expired' || intentStatus === 'cancelled' ? (cancelled ? 'cancelled' : 'expired')
+  const sessionEnded = attributes.status === 'expired' || intentStatus === 'cancelled';
+  if (!sessionEnded && ['processing', 'pending', 'awaiting_next_action', 'awaiting_payment_method'].includes(intentStatus)) return 'pending';
+  const terminal = sessionEnded ? (cancelled ? 'cancelled' : 'expired')
     : intentStatus === 'failed' || event.paymentAttributes.status === 'failed' ? 'failed' : null;
   if (!terminal) return 'pending';
   await releaseOrderReservations(client, payment.order_id, terminal === 'cancelled' ? 'cancelled' : 'failed', `PayMongo ${terminal}`);
@@ -968,16 +967,17 @@ export const handlePaymongoWebhook = async (req, res) => {
     const resolvedStatus = isCapturedPayment(payment) ? payment.order_payment_status : event.resolvedStatus;
     const emittedStatus = isPaidEvent || resolvedStatus === 'paid' ? 'paid'
       : ['failed', 'expired'].includes(resolvedStatus) ? 'failed' : resolvedStatus === 'cancelled' ? 'cancelled' : 'payment_pending';
-    if (isCapturedPayment(payment) && !isPaidEvent) {
+    if (isPaidEvent || isCapturedPayment(payment) || resolvedStatus === 'paid'
+        || resolvedStatus === payment.status || resolvedStatus === 'pending') {
       emitOrderStatusUpdate(payment.order_id);
       return res.json({ message: 'SUCCESS' });
     }
     void createOrderWorkflowNotification(pool, {
       userId: payment.order_user_id,
       orderId: payment.order_id,
-      type: emittedStatus === 'paid' ? 'payment_success' : emittedStatus === 'failed' ? 'payment_failed' : 'payment_update',
+      type: emittedStatus === 'failed' ? 'payment_failed' : 'payment_update',
       status: emittedStatus,
-      title: emittedStatus === 'paid' ? 'Payment received' : emittedStatus === 'failed' ? 'Payment failed' : 'Payment update',
+      title: emittedStatus === 'failed' ? 'Payment failed' : 'Payment update',
     }).catch(error => console.error('Payment notification failed:', error.message));
     emitOrderStatusUpdate(payment.order_id);
     return res.json({ message: 'SUCCESS' });

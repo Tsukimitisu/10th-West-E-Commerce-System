@@ -1,6 +1,7 @@
 import { applyPageMetadata, writeTextToClipboard } from '../utils/storefrontShare.js';
 import { getWishlistProductIds } from '../utils/wishlistIdentity.js';
 import OptionImage from '../components/ui/OptionImage.jsx';
+import ProductImageViewer from '../components/customer/ProductImageViewer';
 import useCatalogRevision from '../hooks/useCatalogRevision.js';
 import { availableStock } from '../utils/cartProduct.js';
 import { recordRecentlyViewed, removeRecentlyViewed, isRecentlyViewedEligible } from '../utils/recentlyViewed.js';
@@ -919,7 +920,7 @@ const ProductDetail = () => {
       <div className="max-w-7xl mx-auto px-4 pb-28 pt-4 md:pb-16">
         <div className="product-detail-layout grid md:grid-cols-2 gap-8 lg:gap-16 bg-white">
           {/* Images */}
-          <div className="space-y-4">
+          <div className="min-w-0 space-y-4">
             <div className="aspect-square bg-slate-50 rounded-3xl overflow-hidden zoom-container relative border border-slate-200/90">
               {selectedMedia?.type === 'video' ? (
                 <video
@@ -933,15 +934,16 @@ const ProductDetail = () => {
                   controls
                 />
               ) : (
-                <OptionImage src={selectedMedia?.src} fallback={coverImage} alt={product.name} className="w-full h-full object-cover" />
+                <ProductImageViewer src={selectedMedia?.src} fallback={coverImage} name={product.name}
+                  images={[...mediaItems.filter(media => media.type === 'image').map(media => media.src), ...variantRows.map(variant => variant.image_url)]} />
               )}
               {hasDiscount && (
-                <span className="absolute top-4 left-4 bg-red-600 text-white text-sm font-bold px-3 py-1.5 rounded-full shadow-sm">
+                <span className="pointer-events-none absolute top-4 left-4 bg-red-600 text-white text-sm font-bold px-3 py-1.5 rounded-full shadow-sm">
                   -{Math.round((1 - product.sale_price / product.price) * 100)}% OFF
                 </span>
               )}
               {isOutOfStock && (
-                <div className="absolute inset-0 bg-white/75 backdrop-blur-[1px] flex items-center justify-center">
+                <div className="pointer-events-none absolute inset-0 bg-white/75 backdrop-blur-[1px] flex items-center justify-center">
                   <span className="bg-slate-900 text-white text-sm font-bold px-6 py-3 rounded-xl">SOLD OUT</span>
                 </div>
               )}

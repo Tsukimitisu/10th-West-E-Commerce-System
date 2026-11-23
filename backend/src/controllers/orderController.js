@@ -766,6 +766,10 @@ export const confirmOrderDelivery = async (req, res) => {
         message: 'Only shipped or out-for-delivery orders can be confirmed as delivered by a rider.',
       });
     }
+    if (lockedOrder.payment_method === 'gcash' && lockedOrder.payment_status !== 'paid') {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ message: 'Online payment must be verified before delivery.' });
+    }
 
     const orderDetailResult = await client.query(ORDER_NOTIFICATION_DETAIL_QUERY, [id]);
     if (orderDetailResult.rows.length === 0) {

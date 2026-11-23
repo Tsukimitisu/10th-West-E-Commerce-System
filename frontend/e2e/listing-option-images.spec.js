@@ -37,6 +37,78 @@ async function fixture(page,owner=false) {
   return state;
 }
 
+for (const [width, height] of [[360,800], [390,844], [768,1024], [1440,900]]) {
+  for (const kind of ['product','set']) {
+    test(`image viewer fits and navigates ${kind} galleries at ${width}x${height}`, async ({ page }) => {
+      test.setTimeout(90_000);
+      await page.setViewportSize({ width, height });
+      await fixture(page);
+      for (const count of [1,2,8]) {
+        const images = Array.from({length:count}, (_,i) => `/fixture-images/photo-${i}.svg`);
+        const path = kind === 'set' ? 'sets/90' : 'products/21';
+        const api = kind === 'set' ? '**/api/ecommerce-listings/public/sets/90' : '**/api/products/21';
+        const record = kind === 'set' ? {...kit,options:items.map(item=>({...item,image:null})),image:images[0],media:images.map(url=>({url,media_type:'image'}))}
+          : {...product,variants:[],variant_options:[],image:images[0],images};
+        await page.route('**/api/variants/product/21', route => route.fulfill({json:{variants:[],options:[]}}));
+        await page.route(api, route => route.fulfill({json:record}));
+        await page.route('**/fixture-images/photo-*', route => route.fulfill({contentType:'image/svg+xml',
+          body:`<svg xmlns="http://www.w3.org/2000/svg" width="${count===2?4000:800}" height="${count===2?800:4000}"/>`}));
+        if (count === 1) await page.goto('/#/' + path);
+        else await page.reload();
+        const open = page.getByRole('button',{name:'Open image viewer'});
+        await open.click();
+        const dialog = page.getByRole('dialog',{name:'Product images'});
+        const photo = dialog.getByRole('img');
+        const close = dialog.getByRole('button',{name:'Close',exact:true});
+        const previous = dialog.getByRole('button',{name:'Previous image'});
+        const next = dialog.getByRole('button',{name:'Next image'});
+        await expect(photo).toHaveAttribute('src',images[0]);
+        await expect(photo).toHaveCSS('object-fit','contain');
+        for (const element of [dialog.locator('.brand-dialog-panel'),photo,close]) {
+          const box = await element.boundingBox();
+          expect(box.x).toBeGreaterThanOrEqual(0);
+          expect(box.y).toBeGreaterThanOrEqual(0);
+          expect(box.x+box.width).toBeLessThanOrEqual(width+1);
+          expect(box.y+box.height).toBeLessThanOrEqual(height+1);
+          expect(box.height).toBeGreaterThan(0);
+        }
+        expect(await page.evaluate(()=>document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+        if (count > 1) {
+          await expect(previous).toBeDisabled();
+          if (width < 768) {
+            const client = await page.context().newCDPSession(page);
+            const {y,height:photoHeight} = await photo.boundingBox();
+            const swipe = async (start,end) => {
+              for (const [type,x] of [['touchStart',start],['touchMove',end],['touchEnd',end]]) {
+                await client.send('Input.dispatchTouchEvent',{type,touchPoints:type === 'touchEnd' ? [] : [{x,y:y+photoHeight/2}]});
+              }
+            };
+            await swipe(220,60);
+            await expect(photo).toHaveAttribute('src',images[1]);
+            await swipe(60,220);
+            await client.detach();
+          } else {
+            await next.click();
+            await expect(photo).toHaveAttribute('src',images[1]);
+            await previous.click();
+          }
+          await expect(photo).toHaveAttribute('src',images[0]);
+          for (let i=1;i<count;i++) await page.keyboard.press('ArrowRight');
+          await expect(next).toBeDisabled();
+          await page.keyboard.press('ArrowRight');
+          await expect(photo).toHaveAttribute('src',images.at(-1));
+          await page.keyboard.press('ArrowLeft');
+          await expect(photo).toHaveAttribute('src',images.at(-2));
+        } else {
+          await expect(next).toHaveCount(0);
+        }
+        await close.click();
+        await expect(open).toBeFocused();
+      }
+    });
+  }
+}
+
 for(const width of [390,768,1440]) test(`set option image, stock and price stay aligned at ${width}px`,async({page})=>{
   await page.setViewportSize({width,height:950});const state=await fixture(page);
   await page.goto('/#/sets/90');

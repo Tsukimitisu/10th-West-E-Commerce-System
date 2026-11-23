@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { getSalesReport, getSalesByChannel, getTopProducts, getDailySalesTrend, getStockLevelsReport, getProfitReport, getPosSalesReport, getReturnRefundReport, getCustomerAnalytics } from '../../services/api';
 import { BarChart3, Download, Calendar, TrendingUp, Package, DollarSign, ShoppingBag, Boxes, FileText, Printer, Users } from 'lucide-react';
 import { BarChart, Bar, LineChart, Line, PieChart, Pie, Cell, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Legend, Area, AreaChart } from 'recharts';
@@ -6,7 +6,9 @@ import ChartCard from '../../components/owner/ChartCard';
 import PageHeader from '../../components/operations/PageHeader';
 import LoadingSkeleton from '../../components/ui/LoadingSkeleton';
 import EmptyState from '../../components/ui/EmptyState';
-import { buildOwnerReportSections, downloadCsv, openDataReportPdf } from '../../utils/reportExports.js';
+import { buildOwnerReportSections, downloadCsv, openDataReportPdf, ownerReportMetadata } from '../../utils/reportExports.js';
+
+const pesos = new Intl.NumberFormat('en-PH', {style:'currency',currency:'PHP'});
 
 const formatReportDate = (value) => {
   const date = new Date(value);
@@ -28,11 +30,16 @@ const ReportsView = () => {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [warning, setWarning] = useState('');
+  const [exportError, setExportError] = useState('');
+  const [exporting, setExporting] = useState(false);
+  const activeRequest = useRef(0);
 
   const fetchData = async () => {
+    const request = ++activeRequest.current;
     setLoading(true);
     setError('');
     setWarning('');
+    setExportError('');
     try {
       const results = await Promise.allSettled([
         getSalesReport(dateRange),
@@ -45,6 +52,7 @@ const ReportsView = () => {
         getReturnRefundReport(dateRange),
         getCustomerAnalytics(),
       ]);
+      if (request !== activeRequest.current) return;
       if (results.every((result) => result.status === 'rejected')) {
         setError('Reports could not be loaded. Please try again.');
         return;
@@ -71,10 +79,10 @@ const ReportsView = () => {
         mostActive: Array.isArray(customers?.most_active) ? customers.most_active : [],
       });
     } catch (e) { console.error(e); setError('Reports could not be loaded. Please try again.'); }
-    finally { setLoading(false); }
+    finally { if (request === activeRequest.current) setLoading(false); }
   };
 
-  useEffect(() => { fetchData(); }, [dateRange]);
+  useEffect(() => { fetchData(); return () => { activeRequest.current++; }; }, [dateRange]);
 
   const COLORS = ['#111c3d', '#f36a21', '#697180', '#d62232', '#b4bdcc'];
 
@@ -88,25 +96,25 @@ const ReportsView = () => {
     { id: 'customers', label: 'Customers', icon: Users },
   ];
 
-  const handleExport = (type) => {
-    const data = type === 'sales' ? salesTrend : type === 'products' ? topProducts : stockLevels;
-    if (!data?.length) return;
-    downloadCsv({ filename: `${type}-report`, sections: [{ title: `${type} report`, rows: data }] });
-  };
-
-  const handleExportPDF = () => {
-    openDataReportPdf({
-      title: '10th West Moto — Owner Report',
-      rangeLabel: dateRange,
-      sections: buildOwnerReportSections({ salesReport, salesTrend, topProducts, stockLevels, profitReport, posReport, returnReport, customerActivity }),
-    });
-  };
-
-  const handleExportCsv = () => {
-    downloadCsv({
-      filename: `owner-report_${dateRange}`,
-      sections: buildOwnerReportSections({ salesReport, salesTrend, topProducts, stockLevels, profitReport, posReport, returnReport, customerActivity }),
-    });
+  const handleExport = async (format, sectionTitle) => {
+    setExportError('');
+    try {
+      const report = ownerReportMetadata(dateRange, posReport?.business_time_zone);
+      report.sections = buildOwnerReportSections({ salesReport, salesTrend, topProducts, stockLevels, profitReport, posReport, returnReport, customerActivity });
+      if (sectionTitle || tab === 'pos') {
+        report.title = sectionTitle || 'POS Sales Report';
+        report.filename = report.title.toLowerCase().replaceAll(' ', '-') + '_' + dateRange;
+        report.sections = report.sections.filter(section => sectionTitle ? section.title === sectionTitle : section.title.startsWith('POS'));
+      }
+      if (format === 'csv') downloadCsv(report);
+      if (format === 'pdf' && !await openDataReportPdf(report)) setExportError('Allow pop-ups to print this report.');
+      if (format === 'xlsx') {
+        setExporting(true);
+        const { downloadWorkbook } = await import('../../utils/reportWorkbook.js');
+        await downloadWorkbook(report);
+      }
+    } catch { setExportError('The report could not be exported. Please try again.'); }
+    finally { setExporting(false); }
   };
 
   return (
@@ -115,14 +123,12 @@ const ReportsView = () => {
         title="Reports & analytics"
         description="Real sales, product, inventory, customer, and profitability reporting."
         actions={<>
-          <button onClick={handleExportPDF} disabled={loading || Boolean(error) || Boolean(warning)} className="inline-flex min-h-10 items-center gap-2 rounded-lg border border-slate-300 bg-white px-3 text-sm font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50">
-            <Printer size={16} aria-hidden="true" /> PDF
-          </button>
-          <button onClick={handleExportCsv} disabled={loading || Boolean(error) || Boolean(warning)} className="inline-flex min-h-10 items-center gap-2 rounded-lg border border-slate-300 bg-white px-3 text-sm font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50">
-            <FileText size={16} aria-hidden="true" /> CSV for Excel
-          </button>
+          {['pdf','csv','xlsx'].map(format => <button key={format} onClick={() => handleExport(format)} disabled={loading || exporting || Boolean(error) || Boolean(warning)} className="inline-flex min-h-10 items-center gap-2 rounded-lg border border-slate-300 bg-white px-3 text-sm font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50">
+            {format === 'pdf' ? <Printer size={16} aria-hidden="true" /> : <FileText size={16} aria-hidden="true" />} {format === 'xlsx' ? 'Excel' : format.toUpperCase()}
+          </button>)}
         </>}
       />
+      {exportError && <p role="alert" className="text-sm text-red-700">{exportError}</p>}
 
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white p-2 sm:px-4">
         <div tabIndex={0} className="flex max-w-full gap-1 overflow-x-auto" role="group" aria-label="Report type">
@@ -167,7 +173,7 @@ const ReportsView = () => {
 
               <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
                 <div className="lg:col-span-2">
-                  <ChartCard title="Sales Trend" action={<button onClick={() => handleExport('sales')} disabled={Boolean(warning)} className="flex items-center gap-1 text-xs text-slate-600 disabled:opacity-50"><Download size={12} /> CSV</button>}>
+                  <ChartCard title="Sales Trend" action={<button onClick={() => handleExport('csv', 'Sales Trend')} disabled={Boolean(warning)} className="flex items-center gap-1 text-xs text-slate-600 disabled:opacity-50"><Download size={12} /> CSV</button>}>
                     {salesTrend.length ? <ResponsiveContainer width="100%" height={280}>
                       <AreaChart data={salesTrend}>
                         <defs><linearGradient id="salesGrad" x1="0" y1="0" x2="0" y2="1"><stop offset="5%" stopColor="#f36a21" stopOpacity={0.1} /><stop offset="95%" stopColor="#f36a21" stopOpacity={0} /></linearGradient></defs>
@@ -201,7 +207,7 @@ const ReportsView = () => {
           {/* Products Tab */}
           {tab === 'products' && (
             <div className="space-y-4">
-              <ChartCard title="Top Selling Products" action={<button onClick={() => handleExport('products')} disabled={Boolean(warning)} className="flex items-center gap-1 text-xs text-slate-600 disabled:opacity-50"><Download size={12} /> CSV</button>}>
+              <ChartCard title="Top Selling Products" action={<button onClick={() => handleExport('csv', 'Top Products')} disabled={Boolean(warning)} className="flex items-center gap-1 text-xs text-slate-600 disabled:opacity-50"><Download size={12} /> CSV</button>}>
                 {topProducts.length > 0 ? (
                   <ResponsiveContainer width="100%" height={350}>
                     <BarChart data={topProducts.slice(0, 10)} layout="vertical">
@@ -220,7 +226,7 @@ const ReportsView = () => {
           {/* Inventory Tab */}
           {tab === 'inventory' && (
             <div className="space-y-4">
-              <ChartCard title="Stock Level Distribution" action={<button onClick={() => handleExport('inventory')} disabled={Boolean(warning)} className="flex items-center gap-1 text-xs text-slate-600 disabled:opacity-50"><Download size={12} /> CSV</button>}>
+              <ChartCard title="Stock Level Distribution" action={<button onClick={() => handleExport('csv', 'Inventory Stock')} disabled={Boolean(warning)} className="flex items-center gap-1 text-xs text-slate-600 disabled:opacity-50"><Download size={12} /> CSV</button>}>
                 {stockLevels.length > 0 ? (
                   <ResponsiveContainer width="100%" height={300}>
                     <BarChart data={stockLevels.slice(0, 20)}>
@@ -304,14 +310,17 @@ const ReportsView = () => {
             <div className="space-y-4">
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                 {[
+                  ['Transactions', posReport?.transaction_count || 0],
                   ['Completed sales', posReport?.total_sales || 0],
-                  ['POS revenue', `₱${Number(posReport?.total_revenue || 0).toLocaleString()}`],
+                  ['Net POS revenue', pesos.format(posReport?.total_revenue || 0)],
                   ['Voided sales', posReport?.voided_sales || 0],
+                  ['Settled refunds', pesos.format(posReport?.refunded_amount || 0)],
+                  ...Object.entries(posReport?.payment_totals || {}).map(([method, amount]) => [`Net ${method}`, pesos.format(amount)]),
                 ].map(([label, value]) => <div key={label} className="rounded-xl border border-slate-200 bg-white p-4"><p className="text-xs text-gray-400">{label}</p><p className="mt-1 text-xl font-bold text-white">{value}</p></div>)}
               </div>
               <ChartCard title="POS transactions">
                 <div tabIndex={0} className="overflow-x-auto">
-                  <table className="w-full min-w-[620px] text-sm"><thead><tr className="border-b border-slate-200 text-left text-xs text-gray-400"><th className="p-3">Receipt</th><th className="p-3">Status</th><th className="p-3">Payment</th><th className="p-3">Date</th><th className="p-3 text-right">Total</th></tr></thead><tbody>{(posReport?.sales || []).map((sale) => <tr key={sale.id} className="border-b border-slate-200/60"><td className="p-3 text-white">{sale.receipt_number}</td><td className="p-3 text-gray-300">{sale.voided_at ? 'voided' : sale.status}</td><td className="p-3 text-gray-300">{sale.payment_status}</td><td className="p-3 text-gray-300">{new Date(sale.created_at).toLocaleDateString()}</td><td className="p-3 text-right font-semibold text-white">₱{Number(sale.total_amount).toLocaleString()}</td></tr>)}</tbody></table>
+                  <table className="w-full min-w-[620px] text-sm"><thead><tr className="border-b border-slate-200 text-left text-xs text-gray-400"><th className="p-3">Receipt</th><th className="p-3">Status</th><th className="p-3">Payment</th><th className="p-3">Date</th><th className="p-3 text-right">Net amount</th></tr></thead><tbody>{(posReport?.sales || []).map((sale) => <tr key={sale.id} className="border-b border-slate-200/60"><td className="p-3 text-white">{sale.receipt_number}</td><td className="p-3 text-gray-300">{sale.voided_at ? 'voided' : sale.status}</td><td className="p-3 text-gray-300">{sale.payment_method || 'Unspecified'}</td><td className="p-3 text-gray-300">{new Date(sale.created_at).toLocaleString('en-PH', {timeZone:posReport.business_time_zone || 'Asia/Manila'})}</td><td className="p-3 text-right font-semibold text-white">{pesos.format(sale.net_amount)}</td></tr>)}</tbody></table>
                   {!posReport?.sales?.length && <p className="p-8 text-center text-sm text-gray-400">No valid POS transactions in this period.</p>}
                 </div>
               </ChartCard>

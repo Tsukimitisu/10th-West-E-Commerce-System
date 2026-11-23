@@ -29,5 +29,6 @@ test('staff orders disable status changes for POS orders', async () => {
   assert.match(source, /isInStoreOrder/);
   assert.match(source, /POS_STATUS_LOCK_HELP/);
   assert.match(source, /Status Locked/);
-  assert.match(source, /disabled=\{isInStoreOrder/);
+  assert.match(source, /if \(!order \|\| isInStoreOrder\(order\)\) return \[\]/);
+  assert.match(source, /disabled=\{!canUpdateOrder\(detailOrder\)\}/);
 });

@@ -6,7 +6,7 @@ import { cartPendingKey, useCart } from '../context/CartContext';
 import { getCurrentAuthUser } from '../services/authSession.js';
 import SetOptionCards from '../components/customer/SetOptionCards.jsx';
 import SetCustomerActions from '../components/customer/SetCustomerActions.jsx';
-import OptionImage from '../components/ui/OptionImage.jsx';
+import ProductImageViewer from '../components/customer/ProductImageViewer';
 import RichText from '../components/ui/RichText';
 import EmptyState from '../components/ui/EmptyState';
 import BrandButton from '../components/ui/BrandButton';
@@ -95,9 +95,10 @@ const SetProductDetail = () => {
         <span className="truncate text-slate-900" aria-current="page">{set.name}</span>
       </nav>
       <div className="grid gap-8 md:grid-cols-2">
-        <div>
+        <div className="min-w-0">
           <div className="aspect-square overflow-hidden rounded-2xl border border-slate-200 bg-white">
-            <OptionImage src={displayImage} fallback={set.image} alt={set.name} className="h-full w-full object-contain" width="720" height="720" />
+            <ProductImageViewer src={displayImage} fallback={set.image} name={set.name}
+              images={[...gallery, ...set.options.map(option => option.image)]} />
           </div>
           {gallery.length > 1 && <div className="mt-3 flex gap-2 overflow-x-auto" role="group" aria-label="Set images">
             {gallery.map((url, index) => <button key={url} type="button" onClick={() => setSelectedImage(index)} aria-label={`Show image ${index + 1}`} aria-pressed={index === selectedImage} className={`h-16 w-16 shrink-0 overflow-hidden rounded-lg border-2 ${index === selectedImage ? 'border-orange-600' : 'border-slate-200'}`}><img src={resolveProductImageUrl(url)} onError={handleProductImageError} alt="" className="h-full w-full object-cover" /></button>)}

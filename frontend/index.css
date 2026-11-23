@@ -209,16 +209,6 @@ input[type="password"]::-ms-clear {
   cursor: zoom-in;
 }
 
-.zoom-container img {
-  transition: transform 250ms ease;
-}
-
-@media (hover: hover) {
-  .zoom-container:hover img {
-    transform: scale(1.08);
-  }
-}
-
 .animate-fade-in,
 .animate-fadeIn {
   animation: fade-in 220ms ease-out both;

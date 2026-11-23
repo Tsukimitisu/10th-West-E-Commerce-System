@@ -19,6 +19,28 @@ const TRANSITIONS = {
   returned: ['refund_processing'],
   refund_processing: ['refunded', 'partially_refunded'],
 };
+const FULFILLMENT_STATUSES = new Set(['processing', 'packed', 'ready_for_pickup', 'shipped', 'out_for_delivery', 'delivered']);
+
+export const reactivateReleasedReservations = async (client, orderId) => {
+  const released = await client.query(`SELECT * FROM stock_reservations WHERE order_id = $1 AND status = 'released' ORDER BY product_id, variant_id FOR UPDATE`, [orderId]);
+  const required = new Map();
+  for (const row of released.rows) {
+    const table = row.variant_id ? 'product_variants' : 'products';
+    const id = row.variant_id || row.product_id;
+    const key = `${table}:${id}`;
+    const quantity = (required.get(key) || 0) + Number(row.quantity);
+    required.set(key, quantity);
+    const { rows } = await client.query(`SELECT stock_quantity - reserved_stock AS available FROM ${table} WHERE id = $1 FOR UPDATE`, [id]);
+    if (Number(rows[0]?.available ?? 0) < quantity) return false;
+  }
+  if (!released.rowCount) return false;
+  for (const row of released.rows) {
+    const table = row.variant_id ? 'product_variants' : 'products';
+    await client.query(`UPDATE ${table} SET reserved_stock = reserved_stock + $1, updated_at = NOW() WHERE id = $2`, [row.quantity, row.variant_id || row.product_id]);
+  }
+  await client.query(`UPDATE stock_reservations SET status = 'active', released_at = NULL WHERE order_id = $1 AND status = 'released'`, [orderId]);
+  return true;
+};
 
 export const commitCodReservations = async (client, orderId, actorId) => {
   const reservations = await client.query(
@@ -161,13 +183,24 @@ export const updateOrderStatusSecure = async (req, res) => {
         code: 'POS_ORDER_STATUS_LOCKED',
       });
     }
-    if (!(TRANSITIONS[order.status] || []).includes(nextStatus)) {
+    const isGcash = order.payment_method === 'gcash';
+    const resumePaidOrder = isGcash && order.status === 'payment_pending'
+      && order.payment_status === 'paid' && nextStatus === 'processing';
+    if (!(TRANSITIONS[resumePaidOrder ? 'paid' : order.status] || []).includes(nextStatus)
+        || (isGcash && nextStatus === 'paid')) {
       await client.query('ROLLBACK');
       return res.status(409).json({ message: `Transition from ${order.status} to ${nextStatus} is not allowed.` });
     }
-    if (order.payment_method === 'gcash' && nextStatus === 'processing' && order.payment_status !== 'paid') {
+    if (isGcash && FULFILLMENT_STATUSES.has(nextStatus) && order.payment_status !== 'paid') {
       await client.query('ROLLBACK');
       return res.status(409).json({ message: 'Online payment must be verified before processing.' });
+    }
+    if (resumePaidOrder) {
+      const captured = await client.query(`SELECT 1 FROM payments
+        WHERE order_id = $1 AND provider = 'paymongo' AND method = 'gcash' AND status = 'paid' LIMIT 1`, [orderId]);
+      if (!captured.rowCount) throw Object.assign(new Error('Online payment must be verified before processing.'), { status: 409 });
+      await reactivateReleasedReservations(client, orderId);
+      stockUpdates = await commitCodReservations(client, orderId, req.user.id);
     }
     if (order.payment_method === 'cod' && order.status === 'pending' && nextStatus === 'processing') {
       stockUpdates = await commitCodReservations(client, orderId, req.user.id);

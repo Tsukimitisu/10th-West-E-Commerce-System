@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import test, { after, afterEach, before, beforeEach, mock } from 'node:test';
+import pg from 'pg';
 
 process.env.NODE_ENV = 'test';
 process.env.TEST_DATABASE_URL = 'postgresql://invalid:invalid@127.0.0.1:1/invalid';
@@ -9,6 +10,8 @@ process.env.PAYMONGO_WEBHOOK_SECRET = 'whsk_test_webhook_verification';
 
 const { default: pool } = await import('../config/database.js');
 const { handlePaymongoWebhook, releaseExpiredReservations, __testing } = await import('./secureCheckoutController.js');
+const { updateOrderStatusSecure } = await import('./orderWorkflowController.js');
+const { default: ordersRouter } = await import('../routes/orders.js');
 
 const makeResponse = () => ({
   statusCode: 200,
@@ -95,6 +98,12 @@ const createWebhookDatabase = ({ paymentId = 701, orderId = 501, failed = false,
   const client = {
     async query(sql, params = []) {
       const source = String(sql);
+      if (source.includes('SELECT * FROM orders WHERE id = $1 FOR UPDATE')) return { rows: [{
+        id: orderId, user_id: 41, status: state.orderStatus, payment_method: 'gcash', payment_status: state.orderPaymentStatus,
+      }], rowCount: 1 };
+      if (source.includes("FROM payments WHERE order_id") && source.includes("status = 'paid'")) {
+        return { rows: [], rowCount: Number(state.paymentStatus === 'paid') };
+      }
       if (source.includes('SELECT user_id, payment_method, payment_status, payment_metadata FROM orders')) return { rows: [{
         user_id: 41, payment_method: 'gcash', payment_status: state.orderPaymentStatus,
         payment_metadata: { cart_checkout: { source: 'cart', lines: [{ id: 91, product_id: 11, variant_id: null, quantity: 2 }], completed_at: state.cartCleanup } },
@@ -116,6 +125,9 @@ const createWebhookDatabase = ({ paymentId = 701, orderId = 501, failed = false,
           : { rows: [], rowCount: 0 };
       }
       if (source.includes("FROM stock_reservations WHERE order_id") && source.includes("status = 'released'")) return { rows: [{ product_id: 11, variant_id: null, quantity: 2 }], rowCount: 1 };
+      if (source.includes('SELECT 1 FROM stock_reservations') && source.includes("status = 'committed'")) {
+        return { rows: [], rowCount: Number(state.reservationStatus === 'committed') };
+      }
       if (source.includes('AS available FROM products')) return { rows: [{ available: recoveryStock }], rowCount: 1 };
       if (source.includes("UPDATE stock_reservations SET status = 'active'")) state.reservationStatus = 'active';
       if (source.includes('UPDATE products SET stock_quantity = stock_quantity -')) {
@@ -140,6 +152,8 @@ const createWebhookDatabase = ({ paymentId = 701, orderId = 501, failed = false,
       }
       if (source.includes('UPDATE payments SET status = $2')) state.paymentStatus = params[1];
       if (source.includes('INSERT INTO order_status_history')) state.historyWrites += 1;
+      if (source.includes('INSERT INTO notifications')) state.notificationWrites += 1;
+      if (source.includes('UPDATE orders SET status = $2, updated_at')) state.orderStatus = params[1];
       return { rows: [], rowCount: 1 };
     },
     release() {},
@@ -192,6 +206,22 @@ test('checkout paid selects the successful attempt, even when an earlier attempt
   assert.equal(__testing.extractPaymongoEvent(payload).externalPaymentId, 'pay_test_1');
 });
 
+test('reconciliation finds a paid intent attempt when the checkout lists an older failure', async () => {
+  const { client, state } = createWebhookDatabase();
+  const checkout = checkoutPaidPayload().data.attributes.data;
+  checkout.attributes.payment_intent = { data: { attributes: { payments: checkout.attributes.payments } } };
+  checkout.attributes.payments = [{ id: 'pay_old', attributes: { status: 'failed' } }];
+  mock.method(globalThis, 'fetch', async () => ({ ok: true, json: async () => ({ data: checkout }) }));
+  const payment = { id: 701, order_id: 501, order_user_id: 41, status: 'pending',
+    external_checkout_id: checkout.id, amount: '1250.50', currency: 'PHP' };
+  assert.equal(await __testing.reconcilePaymongoPayment(client, payment), 'paid');
+  assert.equal(state.orderStatus, 'paid');
+  assert.equal(state.stockDeductions, 1);
+  assert.equal(state.notificationWrites, 1);
+  assert.equal(await __testing.reconcilePaymongoPayment(client, { ...payment, status: 'paid', order_payment_status: 'paid' }), 'paid');
+  assert.equal(state.notificationWrites, 1);
+});
+
 test('checkout paid parser accepts JSON:API data envelopes used by provider deliveries', () => {
   const payload = checkoutPaidPayload('evt_enveloped');
   const originalResource = payload.data.attributes.data;
@@ -228,6 +258,167 @@ test('paid webhook marks payment and order paid and deducts reserved stock exact
   assert.equal(duplicate.body.message, 'Event already processed.');
   assert.equal(state.stockDeductions, 1);
   assert.equal(state.historyWrites, 1);
+  assert.equal(state.notificationWrites, 1);
+
+  const secondDelivery = makeResponse();
+  await handlePaymongoWebhook(signedRequest(checkoutPaidPayload('evt_checkout_paid_again')), secondDelivery);
+  assert.equal(secondDelivery.statusCode, 200);
+  assert.equal(state.stockDeductions, 1);
+  assert.equal(state.historyWrites, 1);
+  assert.equal(state.notificationWrites, 1);
+});
+
+const processOrder = async (role, status = 'processing') => {
+  const res = makeResponse();
+  await updateOrderStatusSecure({ params: { id: 501 }, body: { status },
+    user: { id: 42, role }, ip: '127.0.0.1', get: () => 'fixture' }, res);
+  return res;
+};
+
+for (const role of ['store_staff', 'owner']) {
+  test(`${role} can fulfill verified GCash after released stock becomes available`, async () => {
+    const { client, state } = createWebhookDatabase();
+    Object.assign(state, { paymentStatus: 'paid', orderPaymentStatus: 'paid', reservationStatus: 'released' });
+    mock.method(pool, 'connect', async () => client);
+    assert.equal((await processOrder(role)).statusCode, 200);
+    assert.equal(state.orderStatus, 'processing');
+    assert.equal(state.stockDeductions, 1);
+    assert.equal(state.notificationWrites, 1);
+    assert.equal(state.historyWrites, 1);
+    assert.equal((await processOrder(role)).statusCode, 409);
+    assert.equal(state.stockDeductions, 1);
+    assert.equal(state.notificationWrites, 1);
+    assert.equal(state.historyWrites, 1);
+  });
+}
+
+test('verified GCash remains on hold until released stock can actually be reserved', async () => {
+  const { client, state } = createWebhookDatabase({ recoveryStock: 1 });
+  state.reservationStatus = 'released';
+  mock.method(pool, 'connect', async () => client);
+  const webhook = makeResponse();
+  await handlePaymongoWebhook(signedRequest(checkoutPaidPayload()), webhook);
+  assert.equal(webhook.statusCode, 200);
+  assert.equal(state.orderPaymentStatus, 'paid');
+  assert.equal(state.orderStatus, 'payment_pending');
+  assert.equal((await processOrder('store_staff')).statusCode, 409);
+  assert.equal(state.stockDeductions, 0);
+  assert.equal(state.notificationWrites, 1);
+  assert.equal(state.historyWrites, 1);
+});
+
+for (const paymentState of ['pending', 'failed', 'expired', 'cancelled']) {
+  test(`${paymentState} GCash cannot be placed into fulfillment or marked paid by an operator`, async () => {
+    const { client, state } = createWebhookDatabase();
+    Object.assign(state, { paymentStatus: paymentState, orderPaymentStatus: paymentState });
+    mock.method(pool, 'connect', async () => client);
+    assert.equal((await processOrder('owner')).statusCode, 409);
+    const res = makeResponse();
+    await updateOrderStatusSecure({ params: { id: 501 }, body: { status: 'paid' },
+      user: { id: 42, role: 'store_staff' }, get: () => 'fixture' }, res);
+    assert.equal(res.statusCode, 409);
+    assert.equal(state.notificationWrites, 0);
+    assert.equal(state.historyWrites, 0);
+  });
+}
+
+test('the status route keeps its role and orders.update permission gates', async () => {
+  const route = ordersRouter.stack.find(layer => layer.route?.path === '/:id/status' && layer.route.methods.put).route;
+  const [, roleGuard, permissionGuard] = route.stack.map(layer => layer.handle);
+  mock.method(pool, 'query', async (_sql, [id]) => ({ rows: [{ has_permission: id === 42 }] }));
+  for (const [role, id, allowed] of [
+    ['store_staff', 42, true], ['store_staff', 43, false], ['owner', 44, true], ['admin', 45, true],
+    ['customer', 46, false], ['super_admin', 47, true], ['cashier', 48, false],
+  ]) {
+    const req = { user: { id, role } };
+    const res = makeResponse();
+    let permissionCheck;
+    let entered = false;
+    roleGuard(req, res, () => { permissionCheck = permissionGuard(req, res, () => { entered = true; }); });
+    await permissionCheck;
+    assert.equal(entered, allowed, role);
+    assert.equal(res.statusCode, allowed ? 200 : 403, role);
+  }
+});
+
+// Optional real row-lock test. The database must be a disposable loopback PostgreSQL instance.
+const localPort = process.env.MOTO_WORKFLOW_TEST_PORT;
+test('concurrent checkout callbacks and status requests settle and notify once', { skip: !localPort }, async (t) => {
+  assert.match(localPort, /^\d+$/);
+  const connection = { host: '127.0.0.1', port: Number(localPort), database: 'moto_workflow_test', user: 'postgres', ssl: false };
+  const schema = `workflow_${crypto.randomBytes(6).toString('hex')}`;
+  const admin = new pg.Pool(connection);
+  const db = new pg.Pool({ ...connection, options: `-c search_path=${schema} -c statement_timeout=5000` });
+  t.after(async () => {
+    await db.end();
+    try { await admin.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`); }
+    finally { await admin.end(); }
+  });
+  await admin.query(`CREATE SCHEMA ${schema}`);
+  mock.method(pool, 'connect', () => db.connect());
+  mock.method(pool, 'query', (sql, params) => db.query(sql, params));
+  await db.query(`
+    CREATE TABLE orders(id int PRIMARY KEY, user_id int, source text, status text, payment_method text,
+      payment_status text, payment_metadata jsonb, paid_at timestamptz, payment_reference text, updated_at timestamptz);
+    CREATE TABLE payments(id int PRIMARY KEY, order_id int REFERENCES orders, provider text, method text, status text,
+      amount numeric, currency text, external_checkout_id text, external_payment_id text, paid_at timestamptz, updated_at timestamptz);
+    CREATE TABLE payment_events(id serial PRIMARY KEY, provider text, external_event_id text, event_type text, payload jsonb,
+      payment_id int, processing_status text, processed_at timestamptz, UNIQUE(provider, external_event_id));
+    CREATE TABLE payment_reconciliations(payment_id int, result text, expected_amount numeric, received_amount numeric,
+      expected_currency text, received_currency text, details jsonb);
+    CREATE TABLE products(id int PRIMARY KEY, stock_quantity int, reserved_stock int, updated_at timestamptz);
+    CREATE TABLE stock_reservations(order_id int, product_id int, variant_id int, quantity int, status text,
+      committed_at timestamptz, released_at timestamptz);
+    CREATE TABLE stock_movements(product_id int, variant_id int, order_id int, quantity_delta int,
+      stock_before int, stock_after int, reason text, reference_type text, reference_id int, created_by int);
+    CREATE TABLE order_status_history(order_id int, from_status text, to_status text, source text, changed_by int, note text, metadata jsonb);
+    CREATE TABLE audit_logs(actor_user_id int, action text, entity_type text, entity_id text, ip_address inet,
+      user_agent text, before_data jsonb, after_data jsonb, metadata jsonb);
+    CREATE TABLE notifications(user_id int, type text, title text, message text, reference_id int, reference_type text,
+      thumbnail_url text, metadata jsonb);
+    INSERT INTO orders(id,user_id,source,status,payment_method,payment_status)
+      VALUES (501,41,'online','payment_pending','gcash','pending');
+    INSERT INTO payments(id,order_id,provider,method,status,amount,currency,external_checkout_id)
+      VALUES (701,501,'paymongo','gcash','pending',1250.50,'PHP','cs_test_checkout_1');
+    INSERT INTO products(id,stock_quantity,reserved_stock) VALUES (11,8,2);
+    INSERT INTO stock_reservations(order_id,product_id,quantity,status) VALUES (501,11,2,'active');
+  `);
+  const callbacks = ['evt_concurrent', 'evt_concurrent', 'evt_distinct_delivery'].map(async (id) => {
+    const res = makeResponse();
+    await handlePaymongoWebhook(signedRequest(checkoutPaidPayload(id)), res);
+    return res.statusCode;
+  });
+  assert.deepEqual(await Promise.all(callbacks), [200, 200, 200]);
+  const [{ rows: [order] }, { rows: [product] }] = await Promise.all([
+    db.query('SELECT status,payment_status FROM orders WHERE id=501'),
+    db.query('SELECT stock_quantity,reserved_stock FROM products WHERE id=11'),
+  ]);
+  assert.deepEqual(order, { status: 'paid', payment_status: 'paid' });
+  assert.deepEqual(product, { stock_quantity: 6, reserved_stock: 0 });
+
+  const updates = await Promise.all([processOrder('store_staff'), processOrder('owner')]);
+  assert.deepEqual(updates.map(res => res.statusCode).sort(), [200, 409]);
+  const { rows: timeline } = await db.query('SELECT from_status,to_status FROM order_status_history ORDER BY to_status');
+  assert.deepEqual(timeline, [
+    { from_status: 'payment_pending', to_status: 'paid' },
+    { from_status: 'paid', to_status: 'processing' },
+  ]);
+  const { rows: notifications } = await db.query('SELECT user_id,type,reference_id FROM notifications ORDER BY type');
+  assert.deepEqual(notifications, [
+    { user_id: 41, type: 'order_status', reference_id: 501 },
+    { user_id: 41, type: 'payment_success', reference_id: 501 },
+  ]);
+
+  const fulfillment = ['packed', 'ready_for_pickup', 'shipped', 'out_for_delivery', 'delivered'];
+  for (const [index, status] of fulfillment.entries()) {
+    const res = await processOrder(index % 2 ? 'owner' : 'store_staff', status);
+    assert.equal(res.statusCode, 200, status);
+    assert.deepEqual(res.body, { order_id: 501, status, payment_status: 'paid' });
+  }
+  const { rows: historyAfterFulfillment } = await db.query('SELECT to_status FROM order_status_history');
+  const { rows: customerUpdates } = await db.query("SELECT metadata->>'status' AS status FROM notifications WHERE type = 'order_status' AND user_id = 41");
+  assert.deepEqual(historyAfterFulfillment.map(row => row.to_status).sort(), ['paid', 'processing', ...fulfillment].sort());
+  assert.deepEqual(customerUpdates.map(row => row.status).sort(), ['processing', ...fulfillment].sort());
 });
 
 test('payment.failed does not require paid amount fields and never marks the order paid', async () => {
@@ -305,6 +496,22 @@ test('authoritatively cancelled checkout releases reservation and remains cancel
   assert.equal(result, 'cancelled');
   assert.equal(state.paymentStatus, 'cancelled');
   assert.equal(state.orderPaymentStatus, 'cancelled');
+});
+
+test('expired checkout is terminal even when an old intent still awaits payment', async () => {
+  const { client, state } = createWebhookDatabase();
+  mock.method(globalThis, 'fetch', async () => ({ ok: true, json: async () => ({
+    data: { id: 'cs_test_checkout_1', attributes: {
+      status: 'expired', payment_intent: { attributes: { status: 'awaiting_payment_method' } },
+    } },
+  }) }));
+  const result = await __testing.reconcilePaymongoPayment(client, {
+    id: 701, order_id: 501, status: 'pending', external_checkout_id: 'cs_test_checkout_1',
+  });
+  assert.equal(result, 'expired');
+  assert.equal(state.paymentStatus, 'expired');
+  assert.equal(state.orderStatus, 'failed');
+  assert.equal(state.stockDeductions, 0);
 });
 
 test('invalid signature is rejected before database access', async () => {
