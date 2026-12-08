@@ -1,12 +1,13 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { getSalesReport, getSalesByChannel, getTopProducts, getDailySalesTrend, getStockLevelsReport, getProfitReport, getPosSalesReport, getReturnRefundReport, getCustomerAnalytics } from '../../services/api';
-import { BarChart3, Download, Calendar, TrendingUp, Package, DollarSign, ShoppingBag, Boxes, FileText, Printer, Users } from 'lucide-react';
+import { BarChart3, Download, Calendar, TrendingUp, Package, DollarSign, ShoppingBag, Boxes, Users } from 'lucide-react';
 import { BarChart, Bar, LineChart, Line, PieChart, Pie, Cell, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Legend, Area, AreaChart } from 'recharts';
 import ChartCard from '../../components/owner/ChartCard';
 import PageHeader from '../../components/operations/PageHeader';
 import LoadingSkeleton from '../../components/ui/LoadingSkeleton';
 import EmptyState from '../../components/ui/EmptyState';
-import { buildOwnerReportSections, downloadCsv, openDataReportPdf, ownerReportMetadata } from '../../utils/reportExports.js';
+import BrandButton from '../../components/ui/BrandButton';
+import { buildOwnerReportSections, ownerReportMetadata } from '../../utils/reportExports.js';
 
 const pesos = new Intl.NumberFormat('en-PH', {style:'currency',currency:'PHP'});
 
@@ -106,24 +107,15 @@ const ReportsView = () => {
     { id: 'customers', label: 'Customers', icon: Users },
   ];
 
-  const handleExport = async (format, sectionTitle) => {
+  const handleExport = async () => {
     setExportError('');
+    setExporting(true);
     try {
       const report = ownerReportMetadata(dateFilter, posReport?.business_time_zone);
-      report.sections = buildOwnerReportSections({ salesReport, salesTrend, topProducts, stockLevels, stockOverview: stockReport?.overview, profitReport, posReport, returnReport, customerActivity });
-      if (format !== 'xlsx' && (sectionTitle || tab === 'pos')) {
-        report.title = sectionTitle || 'POS Sales Report';
-        report.filename = report.filename.replace('owner-report', report.title.toLowerCase().replaceAll(' ', '-'));
-        report.sections = report.sections.filter(section => sectionTitle ? section.title === sectionTitle : section.title.startsWith('POS'));
-      }
-      if (format === 'csv') downloadCsv(report);
-      if (format === 'pdf' && !await openDataReportPdf(report)) setExportError('Allow pop-ups to print this report.');
-      if (format === 'xlsx') {
-        setExporting(true);
-        const { downloadWorkbook } = await import('../../utils/reportWorkbook.js');
-        await downloadWorkbook(report);
-      }
-    } catch { setExportError('The report could not be exported. Please try again.'); }
+      const sections = buildOwnerReportSections({ salesReport, salesTrend, topProducts, stockLevels, stockOverview: stockReport?.overview, profitReport, posReport, returnReport, customerActivity });
+      const { downloadWorkbook } = await import('../../utils/reportWorkbook.js');
+      await downloadWorkbook({ ...report, sections });
+    } catch { setExportError('The Excel report could not be downloaded. Please try again.'); }
     finally { setExporting(false); }
   };
 
@@ -132,11 +124,12 @@ const ReportsView = () => {
       <PageHeader
         title="Reports & analytics"
         description="Real sales, product, inventory, customer, and profitability reporting."
-        actions={<>
-          {['pdf','csv','xlsx'].map(format => <button key={format} onClick={() => handleExport(format)} disabled={loading || exporting || Boolean(error) || Boolean(warning)} className="inline-flex min-h-10 items-center gap-2 rounded-lg border border-slate-300 bg-white px-3 text-sm font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50">
-            {format === 'pdf' ? <Printer size={16} aria-hidden="true" /> : <FileText size={16} aria-hidden="true" />} {format === 'xlsx' ? 'Excel' : format.toUpperCase()}
-          </button>)}
-        </>}
+        actions={
+          <BrandButton onClick={handleExport} disabled={loading || exporting || Boolean(error) || Boolean(warning)}>
+            <Download size={16} aria-hidden="true" />
+            {exporting ? 'Preparing Excel...' : 'Download Excel'}
+          </BrandButton>
+        }
       />
       {exportError && <p role="alert" className="text-sm text-red-700">{exportError}</p>}
 
@@ -196,7 +189,7 @@ const ReportsView = () => {
 
               <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
                 <div className="lg:col-span-2">
-                  <ChartCard title="Sales Trend" action={<button onClick={() => handleExport('csv', 'Sales Trend')} disabled={Boolean(warning)} className="flex items-center gap-1 text-xs text-slate-600 disabled:opacity-50"><Download size={12} /> CSV</button>}>
+                  <ChartCard title="Sales Trend">
                     {salesTrend.length ? <ResponsiveContainer width="100%" height={280}>
                       <AreaChart data={salesTrend}>
                         <defs><linearGradient id="salesGrad" x1="0" y1="0" x2="0" y2="1"><stop offset="5%" stopColor="#f36a21" stopOpacity={0.1} /><stop offset="95%" stopColor="#f36a21" stopOpacity={0} /></linearGradient></defs>
@@ -230,7 +223,7 @@ const ReportsView = () => {
           {/* Products Tab */}
           {tab === 'products' && (
             <div className="space-y-4">
-              <ChartCard title="Top Selling Products" action={<button onClick={() => handleExport('csv', 'Top Products')} disabled={Boolean(warning)} className="flex items-center gap-1 text-xs text-slate-600 disabled:opacity-50"><Download size={12} /> CSV</button>}>
+              <ChartCard title="Top Selling Products">
                 {topProducts.length > 0 ? (
                   <ResponsiveContainer width="100%" height={350}>
                     <BarChart data={topProducts.slice(0, 10)} layout="vertical">
@@ -250,7 +243,7 @@ const ReportsView = () => {
           {tab === 'inventory' && (
             <div className="space-y-4">
               {stockReport?.overview?.total_inventory_value != null && <p className="text-sm text-slate-700">Current inventory value <strong>{pesos.format(stockReport.overview.total_inventory_value)}</strong></p>}
-              <ChartCard title="Stock Level Distribution" action={<button onClick={() => handleExport('csv', 'Inventory Stock')} disabled={Boolean(warning)} className="flex items-center gap-1 text-xs text-slate-600 disabled:opacity-50"><Download size={12} /> CSV</button>}>
+              <ChartCard title="Stock Level Distribution">
                 {stockLevels.length > 0 ? (
                   <ResponsiveContainer width="100%" height={300}>
                     <BarChart data={stockLevels.slice(0, 20)}>

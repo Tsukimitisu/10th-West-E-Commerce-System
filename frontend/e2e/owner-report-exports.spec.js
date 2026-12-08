@@ -24,9 +24,9 @@ const reportFixtures = {
   'returns-refunds': { returns: [] },
 };
 
-async function downloadReport(page, label) {
+async function downloadReport(page) {
   const pending = page.waitForEvent('download');
-  await page.getByRole('button', { name: label, exact: true }).first().click();
+  await page.getByRole('button', { name: 'Download Excel', exact: true }).first().click();
   return readFile(await (await pending).path());
 }
 
@@ -55,7 +55,7 @@ test('Excel from the POS tab contains the complete report and the same amounts a
   await expect(page.getByText('₱1,050.00', { exact: true })).toBeVisible();
 
   const download = page.waitForEvent('download');
-  await page.getByRole('button', { name: 'Excel', exact: true }).click();
+  await page.getByRole('button', { name: 'Download Excel', exact: true }).click();
   const path = testInfo.outputPath('owner-report.xlsx');
   await (await download).saveAs(path);
   const workbook = new ExcelJS.Workbook();
@@ -65,6 +65,7 @@ test('Excel from the POS tab contains the complete report and the same amounts a
   ]);
   const summary = workbook.getWorksheet('Report Summary');
   expect(summary.getImages()).toHaveLength(1);
+  expect(summary.getCell('A5').fill.fgColor.argb).toBe('FFF36A21');
   expect(summary.getCell('B1').value).toBe('10th West Moto');
   expect(summary.getCell('B2').value).toBe('Owner Report');
   expect(summary.getCell('B3').value).toContain('Last 30 days');
@@ -105,11 +106,11 @@ test('an account without Owner Reports access cannot reach the export controls',
   const state = await staffFixture(page);
   await page.goto('/#/admin/reports');
   await expect(page).not.toHaveURL(/#\/admin\/reports$/);
-  await expect(page.getByRole('button', { name: 'Excel', exact: true })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Download Excel', exact: true })).toHaveCount(0);
   expect(state.calls.some(call => call.path.startsWith('/reports/'))).toBe(false);
 });
 
-test('current and custom date filters apply to CSV and Excel, including empty dates on mobile', async ({ page }) => {
+test('current and custom date filters apply to Excel, including empty dates on mobile', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await ownerFixture(page);
   const datedSales = [
@@ -144,10 +145,10 @@ test('current and custom date filters apply to CSV and Excel, including empty da
   await page.getByRole('button', { name: 'POS', exact: true }).click();
   await page.getByRole('button', { name: 'Today', exact: true }).click();
   await expect(page.getByText('₱1,300.00', { exact: true }).first()).toBeVisible();
-  const today = (await downloadReport(page, 'CSV')).toString('utf8');
-  expect(today).toContain('Today');
-  expect(today).toContain('RANGE-TWO');
-  expect(today).not.toContain('RANGE-ONE');
+  const today = new ExcelJS.Workbook();
+  await today.xlsx.load(await downloadReport(page));
+  expect(today.getWorksheet('Report Summary').getCell('B3').value).toContain('Today');
+  expect(today.getWorksheet('POS Transactions').getColumn(1).values.slice(2)).toEqual(['RANGE-TWO']);
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 
   for (const [start, end, expected] of [
@@ -160,17 +161,10 @@ test('current and custom date filters apply to CSV and Excel, including empty da
     await page.getByRole('button', { name: 'Apply dates' }).click();
     await expect(page.getByText(`Reporting period ${start} to ${end}`)).toBeVisible();
     const workbook = new ExcelJS.Workbook();
-    await workbook.xlsx.load(await downloadReport(page, 'Excel'));
+    await workbook.xlsx.load(await downloadReport(page));
     const summary = workbook.getWorksheet('Report Summary');
     expect(summary.getCell('B3').value).toContain(start === end ? start : `${start} to ${end}`);
     expect(workbook.getWorksheet('POS Transactions').getColumn(1).values.slice(2)).toEqual(expected);
-    if (expected.length === 2) {
-      const csv = (await downloadReport(page, 'CSV')).toString('utf8');
-      expect(csv).toContain(`${start} to ${end}`);
-      expect(csv).toContain('RANGE-ONE');
-      expect(csv).toContain('RANGE-TWO');
-      expect(csv).not.toMatch(/\[object Object\]|private-fixture|pos_metadata/);
-    }
     if (expected[0] === 'No data available') {
       expect(workbook.getWorksheet('Sales Trend').getCell('A2').value).toBe('No data available');
       expect(workbook.getWorksheet('Top Products').getCell('A2').value).toBe('No data available');
@@ -183,7 +177,7 @@ test('current and custom date filters apply to CSV and Excel, including empty da
   }
 });
 
-test('Owner report downloads preserve receipt rows, typed cells and paginated print headers', async ({page}, testInfo) => {
+test('Owner Reports offers Excel only and preserves receipt rows and typed cells', async ({ page }) => {
   await ownerFixture(page);
   const sales = Array.from({length:90}, (_,i)=>({
     id:i+1, receipt_number:'QA-' + (i+1),created_at:'2026-10-02T00:15:00Z',cashier_name:'Lee',customer_name:'Jo',
@@ -201,24 +195,14 @@ test('Owner report downloads preserve receipt rows, typed cells and paginated pr
   for (const name of ['Products','Inventory','Financial','Returns','Customers','Sales','POS']) {
     await tabs.getByRole('button',{name,exact:true}).click();
     await expect(tabs.getByRole('button',{name,exact:true})).toHaveAttribute('aria-pressed','true');
+    await expect(page.getByRole('button', {name:/CSV|PDF/i})).toHaveCount(0);
+    await expect(page.getByRole('button', {name:'Download Excel', exact:true})).toHaveCount(1);
   }
   await page.getByRole('button',{name:'7 days',exact:true}).click();
   await expect(page.getByRole('cell',{name:'QA-1',exact:true})).toBeVisible();
   await expect(page.getByRole('cell',{name:'QA-2',exact:true})).toHaveCount(0);
-  async function download(label) {
-    const pending = page.waitForEvent('download');
-    await page.getByRole('button',{name:label,exact:true}).first().click();
-    return readFile(await (await pending).path());
-  }
-  const csv = (await download('CSV')).toString('utf8');
-  expect(csv).toContain('10th West Moto');
-  expect(csv).toContain('POS Sales Report');
-  expect(csv).toContain('Last 7 days');
-  expect(csv).toContain('Generated');
-  expect(csv).toContain('"20.50","1.00","19.50"');
-  expect(csv).not.toMatch(/QA-2|fixture-internal|pos_metadata|\[object Object\]/);
   const workbook = new ExcelJS.Workbook();
-  await workbook.xlsx.load(await download('Excel'));
+  await workbook.xlsx.load(await downloadReport(page));
   const cover = workbook.getWorksheet('Report Summary');
   expect(cover.getImages()).toHaveLength(1);
   expect(cover.getCell('B3').value).toContain('Last 7 days');
@@ -232,25 +216,10 @@ test('Owner report downloads preserve receipt rows, typed cells and paginated pr
   expect(sheet.getCell('E2').value).toBe('Brake pad ×2, Bolt ×1');
   await page.getByRole('button',{name:'30 days',exact:true}).click();
   await expect(page.getByRole('cell',{name:'QA-90',exact:true})).toBeAttached();
-  await page.evaluate(() => {
-    const open = window.open.bind(window);
-    window.open = (...args) => { const popup = open(...args); popup.print = () => {}; return popup; };
-  });
-  const pending = page.waitForEvent('popup');
-  await page.getByRole('button',{name:'PDF',exact:true}).click();
-  const print = await pending;
-  await expect(print.locator('h1')).toHaveText('POS Sales Report');
-  await expect(print.locator('header')).toContainText('Last 30 days');
-  await expect(print.locator('header img')).toBeVisible();
-  await expect.poll(() => print.locator('header img').evaluate(img => img.complete && img.naturalWidth > 0)).toBe(true);
-  const table = print.locator('section').filter({has:print.getByRole('heading',{name:'POS transactions'})}).locator('table');
-  await expect(table.locator('tbody tr')).toHaveCount(90);
-  await expect(table.locator('thead')).toHaveCSS('display','table-header-group');
-  await expect(table).toContainText('₱19.50');
-  const pdf = await print.pdf({preferCSSPageSize:true, printBackground:true, path:testInfo.outputPath('pos-report.pdf')});
-  expect(pdf.toString('latin1').match(/\/Type \/Page\b/g).length).toBeGreaterThan(1);
-  await print.close();
-  await tabs.getByRole('button',{name:'Sales',exact:true}).click();
-  const ownerCsv = (await download('CSV')).toString('utf8');
-  for (const title of ['Owner Report','Sales Summary','Top Products','Inventory Stock','POS Summary']) expect(ownerCsv).toContain(title);
+  const longerRange = new ExcelJS.Workbook();
+  await longerRange.xlsx.load(await downloadReport(page));
+  const allReceipts = longerRange.getWorksheet('POS Transactions');
+  expect(allReceipts.rowCount).toBe(91);
+  expect(allReceipts.getCell('A91').value).toBe('QA-90');
+  expect(allReceipts.getRow(2).values).not.toContain('fixture-internal');
 });

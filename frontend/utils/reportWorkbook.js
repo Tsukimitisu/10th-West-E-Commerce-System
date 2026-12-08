@@ -3,6 +3,7 @@ import { downloadFile } from './reportExports.js';
 
 const navy = 'FF111C3D';
 const steel = 'FF565E6B';
+const orange = 'FFF36A21';
 const border = { style: 'thin', color: { argb: 'FFDDE1E8' } };
 const formats = {
   money: '"₱"#,##0.00;[Red]("₱"#,##0.00)',
@@ -28,6 +29,8 @@ function writeTable(sheet, { title, columns, rows }, rowNumber, { heading = fals
     const cell = sheet.getCell(rowNumber, 1);
     cell.value = title;
     cell.font = { name: 'Arial', size: 12, bold: true, color: { argb: navy } };
+    cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF6F7F9' } };
+    cell.alignment = { vertical: 'middle', indent: 1 };
     sheet.getRow(rowNumber).height = 24;
     rowNumber++;
   }
@@ -107,6 +110,9 @@ export function buildReportWorkbook({ title, sections, generatedAt, rangeLabel }
     summary.getRow(row).height = 24;
   });
   summary.getCell('B4').numFmt = '"Generated "yyyy-mm-dd hh:mm:ss';
+  summary.mergeCells('A5:F5');
+  summary.getCell('A5').fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: orange } };
+  summary.getRow(5).height = 3;
 
   const byTitle = new Map(sections.map(section => [section.title, section]));
   let nextRow = 6;

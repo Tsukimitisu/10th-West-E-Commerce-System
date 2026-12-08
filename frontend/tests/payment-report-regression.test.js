@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
-import { __testing } from '../utils/reportExports.js';
 
 const read = (file) => readFile(new URL(`../${file}`, import.meta.url), 'utf8');
 
@@ -31,13 +30,4 @@ test('owner refunds are exposed only for a received return request', async () =>
   assert.match(source, /detailOrder\.return_request\?\.status === 'received'/);
   assert.match(source, /processRefund\(approvedReturn\.id/);
   assert.match(source, /Refund can only be processed after the returned item has been received/);
-});
-
-test('report export produces human-readable CSV headers and data-based paginated print tables', () => {
-  const csv = __testing.rowsToCsv([{ order_number: 'TWM-1', total_amount: '1250.50' }]);
-  assert.match(csv, /"Order Number","Total Amount"/);
-  const html = __testing.tableHtml({ title: 'Orders', rows: [{ order_number: 'TWM-1' }] });
-  assert.match(html, /<table>/);
-  assert.match(html, /<thead>/);
-  assert.match(html, /TWM-1/);
 });
