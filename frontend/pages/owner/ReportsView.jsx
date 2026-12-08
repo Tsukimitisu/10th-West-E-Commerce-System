@@ -17,12 +17,14 @@ const formatReportDate = (value) => {
 
 const ReportsView = () => {
   const [tab, setTab] = useState('sales');
-  const [dateRange, setDateRange] = useState('30d');
+  const [dateFilter, setDateFilter] = useState({ range: '30d' });
+  const [startDate, setStartDate] = useState('');
+  const [endDate, setEndDate] = useState('');
   const [salesReport, setSalesReport] = useState(null);
   const [channelData, setChannelData] = useState([]);
   const [topProducts, setTopProducts] = useState([]);
   const [salesTrend, setSalesTrend] = useState([]);
-  const [stockLevels, setStockLevels] = useState([]);
+  const [stockReport, setStockReport] = useState(null);
   const [profitReport, setProfitReport] = useState(null);
   const [posReport, setPosReport] = useState(null);
   const [returnReport, setReturnReport] = useState(null);
@@ -33,6 +35,14 @@ const ReportsView = () => {
   const [exportError, setExportError] = useState('');
   const [exporting, setExporting] = useState(false);
   const activeRequest = useRef(0);
+  const stockLevels = Array.isArray(stockReport?.by_category) ? stockReport.by_category : [];
+  const { range, startDate: appliedStart, endDate: appliedEnd } = dateFilter;
+
+  const applyFilter = (filter) => {
+    if (range === filter.range && appliedStart === filter.startDate && appliedEnd === filter.endDate) return;
+    setLoading(true);
+    setDateFilter(filter);
+  };
 
   const fetchData = async () => {
     const request = ++activeRequest.current;
@@ -42,15 +52,15 @@ const ReportsView = () => {
     setExportError('');
     try {
       const results = await Promise.allSettled([
-        getSalesReport(dateRange),
-        getSalesByChannel(dateRange),
-        getTopProducts(10, dateRange),
-        getDailySalesTrend(dateRange === '7d' ? 7 : dateRange === '30d' ? 30 : 90),
+        getSalesReport(range, appliedStart, appliedEnd),
+        getSalesByChannel(range, appliedStart, appliedEnd),
+        getTopProducts(10, range, appliedStart, appliedEnd),
+        getDailySalesTrend(30, dateFilter),
         getStockLevelsReport(),
-        getProfitReport(dateRange),
-        getPosSalesReport(dateRange),
-        getReturnRefundReport(dateRange),
-        getCustomerAnalytics(),
+        getProfitReport(range, appliedStart, appliedEnd),
+        getPosSalesReport(range, appliedStart, appliedEnd),
+        getReturnRefundReport(range, appliedStart, appliedEnd),
+        getCustomerAnalytics(dateFilter),
       ]);
       if (request !== activeRequest.current) return;
       if (results.every((result) => result.status === 'rejected')) {
@@ -69,7 +79,7 @@ const ReportsView = () => {
         order_count: Number(row.order_count || 0),
       })) : []);
       setTopProducts(Array.isArray(top) ? top : []); setSalesTrend(Array.isArray(trend) ? trend : []);
-      setStockLevels(Array.isArray(stock?.by_category) ? stock.by_category : []); setProfitReport(profit);
+      setStockReport(stock); setProfitReport(profit);
       setPosReport(pos); setReturnReport(returnsAndRefunds);
 
       setCustomerActivity({
@@ -82,7 +92,7 @@ const ReportsView = () => {
     finally { if (request === activeRequest.current) setLoading(false); }
   };
 
-  useEffect(() => { fetchData(); return () => { activeRequest.current++; }; }, [dateRange]);
+  useEffect(() => { fetchData(); return () => { activeRequest.current++; }; }, [dateFilter]);
 
   const COLORS = ['#111c3d', '#f36a21', '#697180', '#d62232', '#b4bdcc'];
 
@@ -99,11 +109,11 @@ const ReportsView = () => {
   const handleExport = async (format, sectionTitle) => {
     setExportError('');
     try {
-      const report = ownerReportMetadata(dateRange, posReport?.business_time_zone);
-      report.sections = buildOwnerReportSections({ salesReport, salesTrend, topProducts, stockLevels, profitReport, posReport, returnReport, customerActivity });
-      if (sectionTitle || tab === 'pos') {
+      const report = ownerReportMetadata(dateFilter, posReport?.business_time_zone);
+      report.sections = buildOwnerReportSections({ salesReport, salesTrend, topProducts, stockLevels, stockOverview: stockReport?.overview, profitReport, posReport, returnReport, customerActivity });
+      if (format !== 'xlsx' && (sectionTitle || tab === 'pos')) {
         report.title = sectionTitle || 'POS Sales Report';
-        report.filename = report.title.toLowerCase().replaceAll(' ', '-') + '_' + dateRange;
+        report.filename = report.filename.replace('owner-report', report.title.toLowerCase().replaceAll(' ', '-'));
         report.sections = report.sections.filter(section => sectionTitle ? section.title === sectionTitle : section.title.startsWith('POS'));
       }
       if (format === 'csv') downloadCsv(report);
@@ -138,11 +148,24 @@ const ReportsView = () => {
             </button>
           ))}
         </div>
-        <div className="flex shrink-0 items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 p-1" role="group" aria-label="Date range">
-            {['7d', '30d', '90d'].map(r => (
-              <button key={r} aria-pressed={dateRange === r} onClick={() => setDateRange(r)} className={`min-h-9 rounded-md px-3 text-xs font-semibold ${dateRange === r ? 'bg-white text-slate-950 ' : 'text-slate-600 hover:text-slate-900'}`}>{r === '7d' ? '7 days' : r === '30d' ? '30 days' : '90 days'}</button>
+        <div className="flex flex-wrap items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 p-1" role="group" aria-label="Date range">
+            {Object.entries({ daily: 'Today', '7d': '7 days', '30d': '30 days', '90d': '90 days' }).map(([key, label]) => (
+              <button key={key} aria-pressed={range === key} onClick={() => applyFilter({ range: key })} className={`min-h-9 rounded-md px-3 text-xs font-semibold ${range === key ? 'bg-white text-slate-950 ' : 'text-slate-600 hover:text-slate-900'}`}>{label}</button>
             ))}
         </div>
+        <form className="flex flex-wrap items-end gap-2" onSubmit={event => {
+          event.preventDefault();
+          if (startDate && endDate && startDate <= endDate) applyFilter({ range: 'custom', startDate, endDate });
+        }}>
+          <label className="text-xs font-medium text-slate-700">Start date
+            <input type="date" required value={startDate} max={endDate || undefined} onChange={event => setStartDate(event.target.value)} className="block min-h-9 rounded-md border border-slate-300 px-2" />
+          </label>
+          <label className="text-xs font-medium text-slate-700">End date
+            <input type="date" required value={endDate} min={startDate || undefined} onChange={event => setEndDate(event.target.value)} className="block min-h-9 rounded-md border border-slate-300 px-2" />
+          </label>
+          <button type="submit" className="min-h-9 rounded-md border border-slate-300 px-3 text-xs font-semibold text-slate-700">Apply dates</button>
+        </form>
+        {range === 'custom' && <p className="w-full text-xs text-slate-700">Reporting period {appliedStart} to {appliedEnd}</p>}
       </div>
 
       {warning && !loading && <p role="status" className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900">{warning} Exports are paused until the full report is available. <button type="button" onClick={fetchData} className="font-semibold underline">Retry</button></p>}
@@ -226,6 +249,7 @@ const ReportsView = () => {
           {/* Inventory Tab */}
           {tab === 'inventory' && (
             <div className="space-y-4">
+              {stockReport?.overview?.total_inventory_value != null && <p className="text-sm text-slate-700">Current inventory value <strong>{pesos.format(stockReport.overview.total_inventory_value)}</strong></p>}
               <ChartCard title="Stock Level Distribution" action={<button onClick={() => handleExport('csv', 'Inventory Stock')} disabled={Boolean(warning)} className="flex items-center gap-1 text-xs text-slate-600 disabled:opacity-50"><Download size={12} /> CSV</button>}>
                 {stockLevels.length > 0 ? (
                   <ResponsiveContainer width="100%" height={300}>
@@ -250,7 +274,7 @@ const ReportsView = () => {
             <div className="space-y-4">
               <div className="ops-inline-kpis">
                 {[
-                  { label: 'Gross Revenue', value: `₱${(profitReport?.total_revenue || salesReport?.total_revenue || 0).toLocaleString()}` },
+                  { label: 'Gross Revenue', value: `₱${(profitReport?.total_revenue ?? salesReport?.total_revenue ?? 0).toLocaleString()}` },
                   { label: profitReport?.profit_exact ? 'Total Cost' : 'Total Cost (incomplete)', value: profitReport?.profit_exact ? `₱${Number(profitReport.total_cost).toLocaleString()}` : 'Not computable' },
                   { label: profitReport?.profit_exact ? 'Net Profit' : 'Net Profit (incomplete)', value: profitReport?.profit_exact ? `₱${Number(profitReport.net_profit).toLocaleString()}` : 'Not computable' },
                   { label: 'Margin', value: profitReport?.profit_exact ? `${Number(profitReport.profit_margin).toFixed(1)}%` : 'Not computable' },
@@ -271,7 +295,7 @@ const ReportsView = () => {
                 <div className="space-y-3">
                   <div className="flex items-center justify-between py-2 border-b border-slate-200">
                     <span className="text-sm text-gray-600">Gross Revenue (Sales)</span>
-                    <span className="text-sm font-semibold text-white">₱{(profitReport?.total_revenue || salesReport?.total_revenue || 0).toLocaleString()}</span>
+                    <span className="text-sm font-semibold text-white">₱{(profitReport?.total_revenue ?? salesReport?.total_revenue ?? 0).toLocaleString()}</span>
                   </div>
                   <div className="flex items-center justify-between py-2 border-b border-slate-200">
                     <span className="text-sm text-gray-600">Cost of Goods Sold (Buying Price)</span>

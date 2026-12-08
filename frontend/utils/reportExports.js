@@ -11,9 +11,9 @@ const currency = new Intl.NumberFormat('en-PH', { style:'currency', currency:'PH
 const normalizeCell = value => value == null || typeof value === 'object' ? '' : value;
 const columnsFor = (rows, columns) => columns || Object.keys(rows[0] || {}).map(key => column(key));
 const display = (value, type) => type === 'money' && typeof value === 'number' ? currency.format(value) : normalizeCell(value);
-const csvCell = value => {
+const csvCell = (value, guardFormula = typeof value === 'string') => {
   const text = String(value ?? '');
-  const safe = typeof value === 'string' && /^\s*[=+@-]/.test(text) ? "'" + text : text;
+  const safe = guardFormula && /^\s*[=+@-]/.test(text) ? "'" + text : text;
   return '"' + safe.replaceAll('"', '""') + '"';
 };
 const rowsToCsv = (rows = [], columns = null) => {
@@ -22,7 +22,9 @@ const rowsToCsv = (rows = [], columns = null) => {
     fields.map(field => csvCell(field.label)).join(','),
     ...rows.map(row => fields.map(({key,type}) => {
       const value = row[key];
-      return csvCell(type === 'money' && typeof value === 'number' ? value.toFixed(2) : normalizeCell(value));
+      return type === 'money' && typeof value === 'number'
+        ? csvCell(value.toFixed(2), false)
+        : csvCell(normalizeCell(value));
     }).join(',')),
   ].join('\r\n');
 };
@@ -44,7 +46,7 @@ export const downloadFile = (filename, blob) => {
 export const downloadCsv = ({ filename, title, rangeLabel, sections, generatedAt }) => {
   const content = [
     [BRAND, title], ['Reporting period', rangeLabel], ['Generated', generatedAt], [],
-  ].map(row => row.map(csvCell).join(',')).join('\r\n') + '\r\n' + sections
+  ].map(row => row.map(value => csvCell(value)).join(',')).join('\r\n') + '\r\n' + sections
     .filter(section => section.rows.length || section.title === 'POS transactions')
     .map(section => [csvCell(section.title), rowsToCsv(section.rows, section.columns)].join('\r\n'))
     .join('\r\n\r\n');
@@ -131,7 +133,7 @@ export const openDataReportPdf = async ({ title, rangeLabel, sections, generated
   return true;
 };
 
-export function buildOwnerReportSections({ salesReport, salesTrend, topProducts, stockLevels, profitReport, posReport, returnReport, customerActivity }) {
+export function buildOwnerReportSections({ salesReport, salesTrend, topProducts, stockLevels, stockOverview, profitReport, posReport, returnReport, customerActivity }) {
   const zone = posReport?.business_time_zone || 'Asia/Manila';
   function section(title, columns, records = []) {
     // Explicit columns are also the public projection for every download format.
@@ -141,7 +143,7 @@ export function buildOwnerReportSections({ salesReport, salesTrend, topProducts,
       if (type === 'datetime') value = localTime(value, zone);
       if (type === 'date') value = String(value).slice(0,10);
       return [key, value];
-    })));
+    }))).filter(record => Object.values(record).some(value => value !== ''));
     return { title, columns, rows };
   }
   const transactions = (posReport?.sales || []).map(sale => ({
@@ -149,13 +151,18 @@ export function buildOwnerReportSections({ salesReport, salesTrend, topProducts,
     status:sale.voided_at || sale.status === 'cancelled' ? 'Voided' : sale.status,
   }));
   return [
-    section('Sales Summary', [money('total_revenue'),count('total_orders'),money('average_order_value'),count('pos_orders','POS orders')], salesReport ? [salesReport] : []),
+    section('Sales Summary', [money('total_revenue','Total sales'),count('total_orders'),money('average_order_value'),count('pos_orders','POS orders')], salesReport ? [salesReport] : []),
     section('Sales Trend', [column('date','Date','date'),count('order_count'),money('revenue'),count('online_orders'),count('pos_orders','POS orders')], salesTrend),
     section('Top Products', [column('name','Product','text',32),column('part_number','Part number'),count('quantity_sold'),money('total_revenue')], topProducts),
+    section('Current Inventory', [count('total_products'),count('total_stock'),money('total_inventory_value','Inventory value')], stockOverview ? [stockOverview] : []),
     section('Inventory Stock', [column('category'),count('product_count'),count('total_stock'),count('low_stock_items')], stockLevels),
-    section('Profit and Loss', [money('total_revenue'),money('total_cost'),money('net_profit'),count('profit_margin','Margin (%)')], profitReport ? [{
-      ...profitReport, total_cost:profitReport.profit_exact ? profitReport.total_cost : 'COGS unavailable',
-      net_profit:profitReport.profit_exact ? profitReport.net_profit : 'COGS unavailable',
+    section('Profit and Loss', [money('total_revenue','Gross revenue'),money('total_cost'),money('gross_profit'),money('net_profit'),count('profit_margin','Margin (%)')], profitReport ? [{
+      ...profitReport,
+      total_revenue: profitReport.total_revenue ?? salesReport?.total_revenue,
+      total_cost: profitReport.profit_exact ? profitReport.total_cost : 'Not computable',
+      gross_profit: profitReport.profit_exact ? profitReport.gross_profit : 'Not computable',
+      net_profit: profitReport.profit_exact ? profitReport.net_profit : 'Not computable',
+      profit_margin: profitReport.profit_exact ? profitReport.profit_margin : 'Not computable',
     }] : []),
     section('POS Summary', [count('transaction_count','Transactions'),count('total_sales','Completed sales'),money('total_revenue','Net revenue'),
       count('voided_sales','Voided sales'),money('refunded_amount','Settled refunds')], posReport ? [posReport] : []),
@@ -168,15 +175,24 @@ export function buildOwnerReportSections({ salesReport, salesTrend, topProducts,
       column('payment_method','Payment method'),column('status','Status'),money('refunded_amount','Refund'),
       column('void_reason','Void reason','text',28),
     ], transactions),
+    section('Returns Summary', [count('total_returns'),count('pending_returns'),count('processed_refunds'),money('refunded_amount')], returnReport ? [returnReport] : []),
     section('Returns and Refunds', [count('id','Return #'),count('order_id','Order #'),column('status'),
       column('refund_status','Refund status'),money('refund_amount','Requested amount'),money('processed_refund','Refund amount'),column('refund_method')], returnReport?.returns),
-    section('Customer Activity', [column('name','Customer','text',30),count('orders'),money('total','Total spent')], customerActivity?.mostActive),
+    section('Customer Activity', [count('total','Total customers'),count('newThisMonth','New this month'),count('averageOrderCount','Avg orders per customer')], customerActivity ? [customerActivity] : []),
+    section('Most Active Customers', [column('name','Customer','text',30),count('orders'),money('total','Total spent')], customerActivity?.mostActive),
   ];
 }
 
-export function ownerReportMetadata(range, zone = 'Asia/Manila') {
-  return { title:'Owner Report', filename:`owner-report_${range}`,
-    rangeLabel:`Last ${parseInt(range,10)} days (${zone})`, generatedAt:`${localTime(new Date(),zone)} (${zone})` };
+export function ownerReportMetadata({ range, startDate, endDate }, zone = 'Asia/Manila') {
+  const generated = localTime(new Date(), zone);
+  const dates = startDate === endDate ? startDate : `${startDate} to ${endDate}`;
+  const period = range === 'custom' ? dates : range === 'daily' ? `Today (${generated.slice(0, 10)})` : `Last ${parseInt(range, 10)} days`;
+  return {
+    title: 'Owner Report',
+    filename: `owner-report_${range === 'custom' ? dates.replaceAll(' ', '_') : range}`,
+    rangeLabel: `${period} (${zone})`,
+    generatedAt: `${generated} (${zone})`,
+  };
 }
 
 export const __testing = { humanizeKey, rowsToCsv, escapeHtml, tableHtml };

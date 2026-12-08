@@ -5312,7 +5312,7 @@ export const getTopProducts = async (limit = 10, range = '30d', startDate, endDa
   return await authenticatedFetch(`${API_URL}/reports/top-products?${params}`);
 };
 
-export const getDailySalesTrend = async (days = 30) => {
+export const getDailySalesTrend = async (days = 30, { range, startDate, endDate } = {}) => {
   if (USE_SUPABASE) {
     const since = new Date();
     since.setDate(since.getDate() - days);
@@ -5330,7 +5330,11 @@ export const getDailySalesTrend = async (days = 30) => {
     });
     return Object.values(dayMap).sort((a, b) => a.date.localeCompare(b.date));
   }
-  return await authenticatedFetch(`${API_URL}/reports/daily-trend?days=${days}`);
+  const params = new URLSearchParams({ days: String(days) });
+  if (range) params.set('range', range);
+  if (startDate) params.set('start_date', startDate);
+  if (endDate) params.set('end_date', endDate);
+  return authenticatedFetch(`${API_URL}/reports/daily-trend?${params}`);
 };
 
 export const getProfitReport = async (range = '30d', startDate, endDate) => {
@@ -5381,8 +5385,12 @@ export const getReturnRefundReport = async (range = '30d', startDate, endDate) =
   return authenticatedFetch(`${API_URL}/reports/returns-refunds?${params}`);
 };
 
-export const getCustomerAnalytics = async () => {
-  return authenticatedFetch(`${API_URL}/reports/customers`);
+export const getCustomerAnalytics = async ({ range, startDate, endDate } = {}) => {
+  const params = new URLSearchParams();
+  if (range) params.set('range', range);
+  if (startDate) params.set('start_date', startDate);
+  if (endDate) params.set('end_date', endDate);
+  return authenticatedFetch(`${API_URL}/reports/customers${params.size ? `?${params}` : ''}`);
 };
 
 // ==================== SUPER ADMIN ====================

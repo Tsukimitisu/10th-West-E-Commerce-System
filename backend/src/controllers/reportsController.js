@@ -5,6 +5,11 @@ const REVENUE_ORDER_STATUSES = ['paid', 'processing', 'packed', 'ready_for_picku
 const REVENUE_ORDER_STATUS_SQL = REVENUE_ORDER_STATUSES.map((status) => `'${status}'`).join(', ');
 const PAID_REPORT_STATUSES = new Set(REVENUE_ORDER_STATUSES);
 const BUSINESS_TIME_ZONE = process.env.BUSINESS_TIME_ZONE || 'Asia/Manila';
+const RANGE_DAYS = { daily: 0, weekly: 7, '7d': 7, monthly: 30, '30d': 30, '90d': 90 };
+const businessClock = new Intl.DateTimeFormat('sv-SE', {
+  timeZone: BUSINESS_TIME_ZONE, year: 'numeric', month: '2-digit', day: '2-digit',
+  hour: '2-digit', minute: '2-digit', second: '2-digit',
+});
 const recognizedSaleSql = (alias) => `${alias}.status IN (${REVENUE_ORDER_STATUS_SQL})
   AND ${alias}.payment_status IN ('paid', 'partially_refunded')
   AND COALESCE(${alias}.integrity_status, 'valid') = 'valid'
@@ -15,12 +20,12 @@ const buildDateFilter = ({ range = '30d', startDate, endDate, alias = 'o', start
   const normalizedRange = String(range || '30d').toLowerCase();
   if (startDate && endDate) {
     return {
-      sql: `AND (${column} AT TIME ZONE $${startIndex})::date BETWEEN $${startIndex + 1}::date AND $${startIndex + 2}::date`,
+      sql: `AND ${column} >= ($${startIndex + 1}::date::timestamp AT TIME ZONE $${startIndex})
+        AND ${column} < (($${startIndex + 2}::date + 1)::timestamp AT TIME ZONE $${startIndex})`,
       params: [BUSINESS_TIME_ZONE, startDate, endDate],
     };
   }
-  const rangeDays = { daily: 0, weekly: 7, '7d': 7, monthly: 30, '30d': 30, '90d': 90 };
-  const days = rangeDays[normalizedRange] ?? 30;
+  const days = RANGE_DAYS[normalizedRange] ?? 30;
   return {
     sql: days === 0
       ? `AND (${column} AT TIME ZONE $${startIndex})::date = (NOW() AT TIME ZONE $${startIndex})::date`
@@ -34,48 +39,27 @@ const toNumber = (value) => {
   return Number.isFinite(parsed) ? parsed : 0;
 };
 
-const dateOnly = (value) => new Date(value).toISOString().slice(0, 10);
-
 const resolveDateWindow = ({ range = 'daily', start_date, end_date, days } = {}) => {
-  const now = new Date();
-  let start = null;
-  let end = null;
-
-  if (days) {
-    start = new Date(now);
-    start.setDate(start.getDate() - Math.max(1, Number.parseInt(days, 10) || 30));
-    return { start, end };
-  }
-
-  if (range === 'daily') {
-    start = new Date(now);
-    start.setHours(0, 0, 0, 0);
-  } else if (range === 'weekly') {
-    start = new Date(now);
-    start.setDate(start.getDate() - 7);
-  } else if (range === 'monthly') {
-    start = new Date(now.getFullYear(), now.getMonth(), 1);
-  } else if (start_date && end_date) {
-    start = new Date(start_date);
-    end = new Date(end_date);
-    end.setHours(23, 59, 59, 999);
-  }
-
-  return { start, end };
-};
-
-const inWindow = (createdAt, window) => {
-  const date = new Date(createdAt);
-  if (Number.isNaN(date.getTime())) return false;
-  if (window.start && date < window.start) return false;
-  if (window.end && date > window.end) return false;
-  return true;
+  if (start_date && end_date) return { start: `${start_date} 00:00:00`, end: `${end_date} 23:59:59` };
+  const now = businessClock.format(new Date());
+  const span = days ?? RANGE_DAYS[range] ?? 30;
+  if (span === 0) return { start: `${now.slice(0, 10)} 00:00:00`, end: `${now.slice(0, 10)} 23:59:59` };
+  const start = new Date(now.replace(' ', 'T') + 'Z');
+  start.setUTCDate(start.getUTCDate() - span);
+  return { start: start.toISOString().slice(0, 19).replace('T', ' ') };
 };
 
 const getReportOrdersFallback = async (filters = {}) => {
+  const { start, end } = resolveDateWindow(filters);
+  // Bound the REST read in UTC, then apply the exact business wall-clock range.
+  const dayMs = 86_400_000;
+  const utcBound = (local, offset) => new Date(Date.parse(local.replace(' ', 'T') + 'Z') + offset).toISOString();
+  const bounds = [`created_at.gte.${utcBound(start, -dayMs)}`];
+  if (end) bounds.push(`created_at.lte.${utcBound(end, dayMs)}`);
   const orders = await supabaseRestFetch('orders', {
     select: 'id,total_amount,discount_amount,source,status,payment_status,integrity_status,user_id,created_at',
     status: `in.(${REVENUE_ORDER_STATUSES.join(',')})`,
+    and: `(${bounds.join(',')})`,
     order: 'created_at.desc',
     limit: 5000,
   }).catch((error) => {
@@ -83,12 +67,16 @@ const getReportOrdersFallback = async (filters = {}) => {
     return [];
   });
 
-  const window = resolveDateWindow(filters);
   return (Array.isArray(orders) ? orders : [])
     .filter((order) => PAID_REPORT_STATUSES.has(String(order.status || '').toLowerCase())
       && ['paid', 'partially_refunded'].includes(String(order.payment_status || '').toLowerCase())
       && String(order.integrity_status || 'valid') === 'valid')
-    .filter((order) => inWindow(order.created_at, window));
+    .filter((order) => {
+      const date = new Date(order.created_at);
+      if (!Number.isFinite(date.getTime())) return false;
+      const local = businessClock.format(date);
+      return local >= start && (!end || local <= end);
+    });
 };
 
 const getProductsFallback = async () => {
@@ -167,8 +155,8 @@ const stockLevelsFallback = async () => {
   };
 };
 
-const topProductsFallback = async ({ limit = 10, start_date, end_date } = {}) => {
-  const orders = await getReportOrdersFallback({ range: 'custom', start_date, end_date });
+const topProductsFallback = async ({ limit = 10, range, start_date, end_date } = {}) => {
+  const orders = await getReportOrdersFallback({ range, start_date, end_date });
   const orderIds = orders.map((order) => Number(order.id)).filter(Boolean);
   const [items, products] = await Promise.all([getOrderItemsFallback(orderIds), getProductsFallback()]);
   const productMap = new Map(products.map((product) => [Number(product.id), product]));
@@ -200,12 +188,12 @@ const topProductsFallback = async ({ limit = 10, start_date, end_date } = {}) =>
     .slice(0, Math.max(1, Number.parseInt(limit, 10) || 10));
 };
 
-const dailyTrendFallback = async ({ days = 30 } = {}) => {
-  const orders = await getReportOrdersFallback({ days });
+const dailyTrendFallback = async (filters) => {
+  const orders = await getReportOrdersFallback(filters);
   const grouped = new Map();
 
   orders.forEach((order) => {
-    const key = dateOnly(order.created_at);
+    const key = businessClock.format(new Date(order.created_at)).slice(0, 10);
     const current = grouped.get(key) || { date: key, order_count: 0, revenue: 0, online_orders: 0, pos_orders: 0 };
     current.order_count += 1;
     current.revenue += toNumber(order.total_amount);
@@ -217,8 +205,8 @@ const dailyTrendFallback = async ({ days = 30 } = {}) => {
   return Array.from(grouped.values()).sort((a, b) => a.date.localeCompare(b.date));
 };
 
-const profitReportFallback = async ({ start_date, end_date } = {}) => {
-  const orders = await getReportOrdersFallback({ range: 'custom', start_date, end_date });
+const profitReportFallback = async ({ range, start_date, end_date } = {}) => {
+  const orders = await getReportOrdersFallback({ range, start_date, end_date });
   const orderIds = orders.map((order) => Number(order.id)).filter(Boolean);
   const items = await getOrderItemsFallback(orderIds);
   const totalRevenue = orders.reduce((sum, order) => sum + toNumber(order.total_amount), 0);
@@ -405,7 +393,7 @@ export const getTopProducts = async (req, res) => {
 
   try {
     if (shouldUseDatabaseReadFallback()) {
-      return res.json(await topProductsFallback({ limit, start_date, end_date }));
+      return res.json(await topProductsFallback({ limit, range, start_date, end_date }));
     }
 
     const dateFilter = buildDateFilter({ range, startDate: start_date, endDate: end_date, startIndex: 2 });
@@ -445,7 +433,7 @@ export const getTopProducts = async (req, res) => {
   } catch (error) {
     console.error('Top products error:', error);
     if (isDatabaseConnectivityError(error)) {
-      return res.json(await topProductsFallback({ limit, start_date, end_date }));
+      return res.json(await topProductsFallback({ limit, range, start_date, end_date }));
     }
     res.status(500).json({ message: 'Server error' });
   }
@@ -453,14 +441,19 @@ export const getTopProducts = async (req, res) => {
 
 // Get daily sales trend
 export const getDailySalesTrend = async (req, res) => {
-  const { days = 30 } = req.query;
+  const { days = 30, range, start_date, end_date } = req.query;
+  const parsedDays = Math.min(365, Math.max(1, Number.parseInt(days, 10) || 30));
+  const scoped = range || (start_date && end_date);
+  const filters = scoped ? { range, start_date, end_date } : { days: parsedDays };
+  const dateFilter = scoped
+    ? buildDateFilter({ range, startDate: start_date, endDate: end_date, alias: 'orders' })
+    : { sql: "AND (created_at AT TIME ZONE $1) >= (NOW() AT TIME ZONE $1) - ($2::int * INTERVAL '1 day')", params: [BUSINESS_TIME_ZONE, parsedDays] };
 
   try {
     if (shouldUseDatabaseReadFallback()) {
-      return res.json(await dailyTrendFallback({ days }));
+      return res.json(await dailyTrendFallback(filters));
     }
 
-    const parsedDays = Math.min(365, Math.max(1, Number.parseInt(days, 10) || 30));
     const result = await pool.query(`
       SELECT 
         (created_at AT TIME ZONE $1)::date as date,
@@ -470,11 +463,10 @@ export const getDailySalesTrend = async (req, res) => {
         COUNT(CASE WHEN source = 'pos' THEN 1 END) as pos_orders
       FROM orders
       WHERE ${recognizedSaleSql('orders')}
-        AND (created_at AT TIME ZONE $1) >= (NOW() AT TIME ZONE $1) - ($2::int * INTERVAL '1 day')
-        AND EXISTS (SELECT 1 FROM order_items valid_items WHERE valid_items.order_id = orders.id)
+        ${dateFilter.sql}
       GROUP BY (created_at AT TIME ZONE $1)::date
       ORDER BY date ASC
-    `, [BUSINESS_TIME_ZONE, parsedDays]);
+    `, dateFilter.params);
 
     res.json(result.rows.map(row => ({
       date: row.date,
@@ -486,7 +478,7 @@ export const getDailySalesTrend = async (req, res) => {
   } catch (error) {
     console.error('Daily sales trend error:', error);
     if (isDatabaseConnectivityError(error)) {
-      return res.json(await dailyTrendFallback({ days }));
+      return res.json(await dailyTrendFallback(filters));
     }
     res.status(500).json({ message: 'Server error' });
   }
@@ -498,7 +490,7 @@ export const getProfitReport = async (req, res) => {
 
   try {
     if (shouldUseDatabaseReadFallback()) {
-      return res.json(await profitReportFallback({ start_date, end_date }));
+      return res.json(await profitReportFallback({ range, start_date, end_date }));
     }
 
     const dateFilter = buildDateFilter({ range, startDate: start_date, endDate: end_date });
@@ -549,7 +541,7 @@ export const getProfitReport = async (req, res) => {
   } catch (error) {
     console.error('Profit report error:', error);
     if (isDatabaseConnectivityError(error)) {
-      return res.json(await profitReportFallback({ start_date, end_date }));
+      return res.json(await profitReportFallback({ range, start_date, end_date }));
     }
     res.status(500).json({ message: 'Server error' });
   }
@@ -656,18 +648,32 @@ export const getReturnRefundReport = async (req, res) => {
   }
 };
 
-export const getCustomerAnalytics = async (_req, res) => {
+export const getCustomerAnalytics = async (req, res) => {
+  const { range, start_date, end_date } = req.query || {};
+  const scoped = range || (start_date && end_date);
+  const dateFilter = scoped
+    ? buildDateFilter({ range, startDate: start_date, endDate: end_date })
+    : { sql: '', params: [BUSINESS_TIME_ZONE] };
   try {
     const result = await pool.query(`
       WITH customer_sales AS (
         SELECT o.user_id,
-               MIN(o.created_at) AS first_order_at,
+               MIN(o.created_at) AS first_period_order_at,
                COUNT(*)::int AS order_count,
                COALESCE(SUM(o.total_amount), 0) AS recognized_revenue
         FROM orders o
         WHERE o.user_id IS NOT NULL
           AND ${recognizedSaleSql('o')}
+          ${dateFilter.sql}
         GROUP BY o.user_id
+      ), customer_history AS (
+        SELECT cs.*, ${scoped ? `COALESCE((
+          SELECT prior.created_at FROM orders prior
+          WHERE prior.user_id = cs.user_id AND prior.created_at < cs.first_period_order_at
+            AND ${recognizedSaleSql('prior')}
+          ORDER BY prior.created_at LIMIT 1
+        ), cs.first_period_order_at)` : 'cs.first_period_order_at'} AS first_order_at
+        FROM customer_sales cs
       ), ranked AS (
         SELECT cs.*, u.name, u.email,
                COUNT(*) OVER()::int AS total_customers,
@@ -675,14 +681,14 @@ export const getCustomerAnalytics = async (_req, res) => {
                  WHERE (cs.first_order_at AT TIME ZONE $1) >= date_trunc('month', NOW() AT TIME ZONE $1)
                ) OVER()::int AS new_this_month,
                AVG(cs.order_count) OVER() AS average_order_count
-        FROM customer_sales cs
+        FROM customer_history cs
         JOIN users u ON u.id=cs.user_id
         WHERE COALESCE(u.is_deleted,false)=false
       )
       SELECT * FROM ranked
       ORDER BY order_count DESC, recognized_revenue DESC
       LIMIT 5
-    `, [BUSINESS_TIME_ZONE]);
+    `, dateFilter.params);
     const first = result.rows[0];
     return res.json({
       total: toNumber(first?.total_customers),
