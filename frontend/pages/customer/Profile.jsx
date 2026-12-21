@@ -300,7 +300,7 @@ const Profile = () => {
     }
 
     if (passData.new !== passData.confirm) {
-      setPassMessage('Passwords do not match');
+      setPassMessage('');
       return;
     }
 
@@ -639,7 +639,9 @@ const Profile = () => {
                     {passwordVisibility.confirm ? <EyeOff size={16} /> : <Eye size={16} />}
                   </button>
                 </div>
-                {passData.confirm && passData.new !== passData.confirm && <p className="mt-1 text-xs text-red-500">Passwords do not match.</p>}
+                <p role="status" className={`mt-1 text-xs ${passData.new === passData.confirm ? 'text-green-700' : 'text-red-600'}`}>
+                  {passData.confirm && (passData.new === passData.confirm ? 'Passwords match' : 'Passwords do not match')}
+                </p>
               </div>
             </div>
             <button type="submit" disabled={passLoading}

@@ -17,6 +17,7 @@ export default function OperationsAccountView({ user, variant = 'staff', profile
   const acceptsRole = role => variant === 'owner' ? ['owner', 'admin'].includes(role) : role === 'store_staff';
   const location = useLocation();
   const [profile, setProfile] = useState({ name: user.name || '', email: user.email || '', phone: user.phone || '' });
+  const [visible, setVisible] = useState({});
   const [password, setPassword] = useState({ current: '', next: '', confirm: '' });
   const [profileFeedback, setProfileFeedback] = useState(null);
   const [passwordFeedback, setPasswordFeedback] = useState(null);
@@ -91,6 +92,7 @@ export default function OperationsAccountView({ user, variant = 'staff', profile
       if (hasPassword) await changePassword(password.current, password.next);
       else { await setLocalPassword(password.next); if (isCurrent()) setCurrentAuthUser({ ...getCurrentAuthUser(), has_local_password: true }); }
       if (!isCurrent()) return;
+      setVisible({});
       setPassword({ current: '', next: '', confirm: '' });
       setPasswordFeedback({ text: hasPassword ? 'Your password has been changed.' : 'Local password set. Your connected account password is unchanged.' });
     } catch (error) { if (isCurrent()) setPasswordFeedback({ error: true, text: error.message || 'Password could not be changed. Try again.' }); }
@@ -146,9 +148,16 @@ export default function OperationsAccountView({ user, variant = 'staff', profile
       <div id={`${skin}-security`} className="space-y-5 scroll-mt-5">
         <SectionCard title={hasPassword ? 'Change password' : 'Set a local password'} description={passwordRequirementsText(policy)}>
           <form className={`${skin}-account-form`} onSubmit={savePassword}>
-            {hasPassword && <label>Current password<input type="password" autoComplete="current-password" required value={password.current} onChange={event => setPassword({ ...password, current: event.target.value })} /></label>}
-            <label>New password<input type="password" autoComplete="new-password" required value={password.next} onChange={event => setPassword({ ...password, next: event.target.value })} /></label>
-            <label>Confirm new password<input type="password" autoComplete="new-password" required value={password.confirm} onChange={event => setPassword({ ...password, confirm: event.target.value })} /></label>
+            {Object.entries({ current: 'Current password', next: 'New password', confirm: 'Confirm new password' }).map(([key, label]) => (
+              (key !== 'current' || hasPassword) && <div key={key} className="flex items-end gap-2">
+                <label className="min-w-0 flex-1">{label}
+                  <input type={visible[key] ? 'text' : 'password'} autoComplete={key === 'current' ? 'current-password' : 'new-password'}
+                    required value={password[key]} onChange={event => setPassword({ ...password, [key]: event.target.value })} />
+                </label>
+                <button type="button" className="min-h-11 w-16 text-sm font-semibold" aria-label={`${visible[key] ? 'Hide' : 'Show'} ${label.toLowerCase()}`}
+                  onClick={() => setVisible({ ...visible, [key]: !visible[key] })}>{visible[key] ? 'Hide' : 'Show'}</button>
+              </div>
+            ))}
             <Feedback skin={skin} value={passwordFeedback} />
             <BrandButton variant="secondary" type="submit" disabled={changing}>{changing ? 'Updating…' : hasPassword ? 'Update password' : 'Set password'}</BrandButton>
           </form>

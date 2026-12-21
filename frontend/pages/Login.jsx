@@ -11,6 +11,7 @@ import { getLoginSubmissionErrorMessage } from '../utils/authErrors';
 
 const LOGIN_ERROR_MESSAGES = {
   access_denied: 'Google sign in was cancelled.',
+  account_locked: 'This account is locked. Try again later or contact support.',
   account_deactivated: 'This account is deactivated. Please contact support.',
   google_not_configured: 'Google login is not configured yet.',
   facebook_not_configured: 'Facebook login is not configured yet.',

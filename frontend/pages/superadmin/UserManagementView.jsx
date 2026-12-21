@@ -2,7 +2,7 @@
 import {
   Users, Search, Plus, Lock, Unlock, Key, Shield, UserCog,
   ChevronDown, ChevronUp, MoreVertical, AlertTriangle, CheckCircle2,
-  XCircle, Eye, Edit3, Trash2, Loader2, RefreshCw, X, Mail, Phone
+  XCircle, Eye, Edit3, Trash2, Loader2, RefreshCw, EyeOff, Mail, Phone
 } from 'lucide-react';
 import {
   adminGetAllUsers, adminLockUser, adminUnlockUser,
@@ -37,6 +37,7 @@ const UserManagementView = () => {
   const [message, setMessage] = useState({ type: '', text: '' });
 
   const [form, setForm] = useState({ name: '', email: '', phone: '', role: 'store_staff', password: '' });
+  const [showResetPassword, setShowResetPassword] = useState(false);
   const [resetPwForm, setResetPwForm] = useState('');
   const [deleteTarget, setDeleteTarget] = useState(null);
   const [roleChange, setRoleChange] = useState(null);
@@ -154,6 +155,7 @@ const UserManagementView = () => {
   const openResetPw = (user) => {
     setSelectedUser(user);
     setResetPwForm('');
+    setShowResetPassword(false);
     setShowModal('resetPw');
   };
 
@@ -311,10 +313,6 @@ const UserManagementView = () => {
             {/* View User */}
             {showModal === 'view' && selectedUser && (
               <div className="p-6">
-                <div className="flex items-center justify-between mb-6">
-                  <h3 className="text-lg font-bold text-slate-950">User Details</h3>
-                  <button aria-label="Close account dialog" onClick={() => setShowModal(null)} className="text-gray-400 hover:text-gray-600"><X size={20} /></button>
-                </div>
                 <div className="space-y-4">
                   <div className="flex items-center gap-4 pb-4 border-b border-slate-200">
                     <div className="w-14 h-14 bg-orange-100 text-orange-800 rounded-full flex items-center justify-center text-xl font-bold">
@@ -352,10 +350,6 @@ const UserManagementView = () => {
             {/* Add / Edit User */}
             {(showModal === 'add' || showModal === 'edit') && (
               <div className="p-6">
-                <div className="flex items-center justify-between mb-6">
-                  <h3 className="text-lg font-bold text-slate-950">{showModal === 'add' ? 'Add New User' : 'Edit User'}</h3>
-                  <button aria-label="Close account dialog" onClick={() => setShowModal(null)} className="text-gray-400 hover:text-gray-600"><X size={20} /></button>
-                </div>
                 <div className="space-y-4">
                   <div>
                     <label htmlFor="managed-user-name" className="text-xs text-gray-400 mb-1 block">Full Name *</label>
@@ -404,10 +398,6 @@ const UserManagementView = () => {
             {/* Reset Password */}
             {showModal === 'resetPw' && selectedUser && (
               <div className="p-6">
-                <div className="flex items-center justify-between mb-6">
-                  <h3 className="text-lg font-bold text-slate-950">Reset Password</h3>
-                  <button aria-label="Close account dialog" onClick={() => setShowModal(null)} className="text-gray-400 hover:text-gray-600"><X size={20} /></button>
-                </div>
                 <div className="space-y-4">
                   <div className="bg-slate-50 rounded-lg p-3 border border-slate-200">
                     <p className="text-sm text-gray-600">Resetting password for: <span className="text-slate-950 font-semibold">{selectedUser.name}</span></p>
@@ -418,7 +408,7 @@ const UserManagementView = () => {
                       <div className="relative">
                         <input id="managed-reset-password" type={showResetPassword ? "text" : "password"} value={resetPwForm} onChange={(e) => setResetPwForm(e.target.value)} placeholder="Min 8 characters"
                           className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg text-sm text-slate-950 placeholder-gray-400 focus:outline-none focus:ring-2 focus:ring-orange-500/30" />
-                        <button type="button" onClick={() => setShowResetPassword(!showResetPassword)} className="absolute right-3 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-300">
+                        <button type="button" aria-label={showResetPassword ? 'Hide password' : 'Show password'} onClick={() => setShowResetPassword(!showResetPassword)} className="absolute right-3 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-300">
                           {showResetPassword ? <EyeOff size={16} /> : <Eye size={16} />}
                         </button>
                       </div>

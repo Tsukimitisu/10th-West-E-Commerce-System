@@ -5,20 +5,20 @@ import { ownerFixture } from './ownerPhaseFixture.js';
 import { staffFixture } from './staffPhaseFixture.js';
 
 const reportFixtures = {
-  sales: { total_orders: 3, total_revenue: 1950, average_order_value: 650, pos_orders: 2 },
-  profit: { total_orders: 3, total_revenue: 1950, total_cost: 1100, gross_profit: 850, net_profit: 850, profit_margin: 43.59, profit_exact: true },
+  sales: { total_orders: 3, total_revenue: 1950, average_order_value: 650, pos_orders: 2, online_orders: 1, online_revenue: 800, pos_revenue: 1150, previous_revenue: 975, status_counts: { paid: 3, pending: 1, cancelled: 0, other: 0 }, payment_totals: { cash: 700, gcash: 1250 } },
+  profit: { gross_revenue: 2100, total_discounts: 50, refunds: 100, net_revenue: 1950, total_orders: 3, total_revenue: 1950, total_cost: 1100, gross_profit: 850, net_profit: 850, profit_margin: 43.59, profit_exact: true },
   pos: {
     transaction_count: 3, total_sales: 2, voided_sales: 1, total_revenue: 1050, refunded_amount: 100,
     payment_totals: { cash: 700, gcash: 350 },
     sales: [
       { id: 1, receipt_number: 'POS-CASH', created_at: '2026-12-01T02:00:00Z', status: 'paid', payment_method: 'cash', gross_amount: 700, net_amount: 700 },
       { id: 2, receipt_number: 'POS-GCASH', created_at: '2026-12-01T02:10:00Z', status: 'partially_refunded', payment_method: 'gcash', gross_amount: 450, net_amount: 350, refunded_amount: 100 },
-      { id: 3, receipt_number: 'POS-VOID', created_at: '2026-12-01T02:20:00Z', status: 'cancelled', payment_method: 'cash', gross_amount: 200, net_amount: 0 },
+      { id: 3, receipt_number: 'POS-VOID', created_at: '2026-12-01T02:20:00Z', status: 'cancelled', void_reason: 'Incorrect part', cashier_name: 'Lee', payment_method: 'cash', gross_amount: 200, net_amount: 0 },
     ],
   },
-  customers: { total: 2, new_this_month: 1, average_order_count: 1.5, most_active: [{ name: 'Rider Jo', orders: 2, total: 1300 }] },
-  'top-products': [{ name: 'Brake pad kit with fitting hardware for front wheels and oversized rotor assemblies', part_number: 'PAD-1', quantity_sold: 3, total_revenue: 1950, internal: { value: 'private-fixture' } }],
-  'stock-levels': { overview: { total_products: 3, total_stock: 27, total_inventory_value: 9200 }, by_category: [{ category: 'Parts', product_count: 3, total_stock: 27, low_stock_items: 2 }] },
+  customers: { total: 2, new_customers: 1, repeat_rate: 50, average_order_count: 1.5, most_active: [{ name: 'Rider Jo', preferred_channel: 'Online', orders: 2, total: 1300 }] },
+  'top-products': [{ name: 'Brake pad kit with fitting hardware for front wheels and oversized rotor assemblies', part_number: 'PAD-1', category_name: 'Parts', motorcycle_model: 'Wave', order_count: 2, variants: [{variant:'Red',name:'Red pad',order_count:1,quantity_sold:1}], quantity_sold: 3, total_revenue: 1950, internal: { value: 'private-fixture' } }],
+  'stock-levels': { overview: { total_products: 3, total_stock: 27, total_inventory_value: 9200, potential_revenue: 14000 }, low_stock: [{name:'Pad',sku:'PAD-1',category:'Parts',stock:0,threshold:1}], by_category: [{ category: 'Parts', product_count: 3, total_stock: 27, low_stock_items: 2 }] },
   'daily-trend': [{ date: '2026-12-01', order_count: 3, revenue: 1950, online_orders: 1, pos_orders: 2 }],
   'sales-by-channel': [],
   'returns-refunds': { returns: [] },
@@ -44,12 +44,19 @@ test('Excel from the POS tab contains the complete report and the same amounts a
   });
   await page.goto('/#/admin/reports');
   const tabs = page.getByRole('group', { name: 'Report type' });
-  await expect(page.getByText('₱1,950', { exact: true })).toBeVisible();
+  await expect(page.getByText('₱1,950.00', { exact: true })).toBeVisible();
+  await expect(page.getByText('Online Revenue', {exact:true})).toBeVisible();
+  await expect(page.getByText('100.00%', { exact: true })).toBeVisible();
+  await tabs.getByRole('button', { name: 'Products' }).click();
+  await page.getByLabel('Motorcycle model').selectOption('Wave');
+  await page.getByLabel('Variant').selectOption('Red');
+  await expect(page.getByRole('cell', { name: 'Red pad' })).toBeVisible();
   await tabs.getByRole('button', { name: 'Financial' }).click();
-  await expect(page.getByText('₱850', { exact: true }).first()).toBeVisible();
+  await expect(page.getByText('₱850.00', { exact: true }).first()).toBeVisible();
   await tabs.getByRole('button', { name: 'Inventory' }).click();
   await expect(page.getByText('₱9,200.00', { exact: true })).toBeVisible();
   await tabs.getByRole('button', { name: 'Customers' }).click();
+  await expect(page.getByRole('cell', { name: 'Online', exact: true })).toBeVisible();
   await expect(page.getByText('Rider Jo', { exact: true })).toBeVisible();
   await tabs.getByRole('button', { name: 'POS' }).click();
   await expect(page.getByText('₱1,050.00', { exact: true })).toBeVisible();
@@ -72,10 +79,10 @@ test('Excel from the POS tab contains the complete report and the same amounts a
   expect(summary.getCell('B4').value).toBeInstanceOf(Date);
   expect(summary.getCell('C1').master.address).toBe('B1');
   expect(sectionValues(summary, 'Sales Summary').slice(0, 4)).toEqual([1950, 3, 650, 2]);
-  expect(sectionValues(summary, 'Profit and Loss')).toEqual([1950, 1100, 850, 850, 43.59]);
+  expect(sectionValues(summary, 'Profit and Loss')).toEqual([2100, 50, 100, 1950, 1100, 850, 43.59, 850]);
   expect(sectionValues(summary, 'POS Summary')).toEqual([3, 2, 1050, 1, 100]);
-  expect(sectionValues(summary, 'Customer Activity')).toEqual([2, 1, 1.5]);
-  expect(sectionValues(summary, 'Most Active Customers')).toEqual(['Rider Jo', 2, 1300]);
+  expect(sectionValues(summary, 'Customer Activity')).toEqual([2, 1, 1.5, 50]);
+  expect(sectionValues(summary, 'Most Active Customers')).toEqual(['Rider Jo', 2, 1300, 'Online']);
 
   const trend = workbook.getWorksheet('Sales Trend');
   expect(trend.getCell('A2').value.toISOString()).toBe('2026-12-01T00:00:00.000Z');
@@ -93,6 +100,8 @@ test('Excel from the POS tab contains the complete report and the same amounts a
   const inventory = workbook.getWorksheet('Inventory Stock');
   expect(sectionValues(inventory, 'Current Inventory').slice(0, 3)).toEqual([3, 27, 9200]);
   expect(sectionValues(inventory, 'Inventory Stock')).toEqual(['Parts', 3, 27, 2]);
+  await expect(page.getByRole('cell', {name:'Incorrect part'})).toBeVisible();
+  await expect(page.getByRole('cell', {name:'Lee'})).toBeVisible();
   const receipts = workbook.getWorksheet('POS Transactions');
   expect(receipts.getColumn(1).values.slice(2)).toEqual(['POS-CASH', 'POS-GCASH', 'POS-VOID']);
   expect(receipts.getCell('L3').value).toBe(100);

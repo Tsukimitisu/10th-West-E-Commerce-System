@@ -20,7 +20,7 @@ export const downloadFile = (filename, blob) => {
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 };
 
-export function buildOwnerReportSections({ salesReport, salesTrend, topProducts, stockLevels, stockOverview, profitReport, posReport, returnReport, customerActivity }) {
+export function buildOwnerReportSections({ salesReport, salesTrend, topProducts, stockLevels, stockOverview, lowStock, trend, profitReport, posReport, returnReport, customerActivity }) {
   const zone = posReport?.business_time_zone || 'Asia/Manila';
   function section(title, columns, records = []) {
     // Explicit columns are also the public projection for the Excel export.
@@ -38,14 +38,18 @@ export function buildOwnerReportSections({ salesReport, salesTrend, topProducts,
     status:sale.voided_at || sale.status === 'cancelled' ? 'Voided' : sale.status,
   }));
   return [
-    section('Sales Summary', [money('total_revenue','Total sales'),count('total_orders'),money('average_order_value'),count('pos_orders','POS orders')], salesReport ? [salesReport] : []),
+    section('Sales Summary', [money('total_revenue','Total sales'),count('total_orders'),money('average_order_value'),count('pos_orders','POS orders'),
+      count('online_orders'),money('online_revenue'),money('pos_revenue','POS revenue'),money('previous_revenue'),count('trend','Change (%)')], salesReport ? [{ ...salesReport, trend }] : []),
+    section('Order status', [column('status'),count('orders')], Object.entries(salesReport?.status_counts || {}).map(([status,orders]) => ({status,orders}))),
+    section('Sales by payment method', [column('method'),money('revenue')], Object.entries(salesReport?.payment_totals || {}).map(([method,revenue]) => ({method,revenue}))),
     section('Sales Trend', [column('date','Date','date'),count('order_count'),money('revenue'),count('online_orders'),count('pos_orders','POS orders')], salesTrend),
-    section('Top Products', [column('name','Product','text',32),column('part_number','Part number'),count('quantity_sold'),money('total_revenue')], topProducts),
-    section('Current Inventory', [count('total_products'),count('total_stock'),money('total_inventory_value','Inventory value')], stockOverview ? [stockOverview] : []),
+    section('Top Products', [column('name','Product','text',32),column('part_number','Part number'),count('quantity_sold'),money('total_revenue'),
+      count('order_count'),money('estimated_profit'),count('margin','Margin (%)'),column('category_name','Category'),column('motorcycle_model')], topProducts),
+    section('Current Inventory', [count('total_products'),count('total_stock'),money('total_inventory_value','Inventory cost value'),money('potential_revenue','Potential retail value')], stockOverview ? [stockOverview] : []),
+    section('Low and out of stock', [column('name','Product'),column('sku','SKU'),column('category'),count('stock'),count('threshold','Reorder level')], lowStock),
     section('Inventory Stock', [column('category'),count('product_count'),count('total_stock'),count('low_stock_items')], stockLevels),
-    section('Profit and Loss', [money('total_revenue','Gross revenue'),money('total_cost'),money('gross_profit'),money('net_profit'),count('profit_margin','Margin (%)')], profitReport ? [{
+    section('Profit and Loss', [money('gross_revenue'),money('total_discounts'),money('refunds'),money('net_revenue'),money('total_cost','COGS'),money('gross_profit'),count('profit_margin','Margin (%)'),money('net_profit','Profit before expenses')], profitReport ? [{
       ...profitReport,
-      total_revenue: profitReport.total_revenue ?? salesReport?.total_revenue,
       total_cost: profitReport.profit_exact ? profitReport.total_cost : 'Not computable',
       gross_profit: profitReport.profit_exact ? profitReport.gross_profit : 'Not computable',
       net_profit: profitReport.profit_exact ? profitReport.net_profit : 'Not computable',
@@ -62,11 +66,13 @@ export function buildOwnerReportSections({ salesReport, salesTrend, topProducts,
       column('payment_method','Payment method'),column('status','Status'),money('refunded_amount','Refund'),
       column('void_reason','Void reason','text',28),
     ], transactions),
-    section('Returns Summary', [count('total_returns'),count('pending_returns'),count('processed_refunds'),money('refunded_amount')], returnReport ? [returnReport] : []),
+    section('Returns Summary', [count('total_returns'),count('pending_returns'),count('processed_refunds'),money('refunded_amount'),count('return_rate','Return rate (%)')], returnReport ? [returnReport] : []),
+    section('Return reasons', [column('reason'),count('requests')], Object.entries(returnReport?.reasons || {}).map(([reason,requests]) => ({reason,requests}))),
+    section('Top returned products', [column('name','Product'),count('quantity')], returnReport?.top_products),
     section('Returns and Refunds', [count('id','Return #'),count('order_id','Order #'),column('status'),
       column('refund_status','Refund status'),money('refund_amount','Requested amount'),money('processed_refund','Refund amount'),column('refund_method')], returnReport?.returns),
-    section('Customer Activity', [count('total','Total customers'),count('newThisMonth','New this month'),count('averageOrderCount','Avg orders per customer')], customerActivity ? [customerActivity] : []),
-    section('Most Active Customers', [column('name','Customer','text',30),count('orders'),money('total','Total spent')], customerActivity?.mostActive),
+    section('Customer Activity', [count('total','Active customers'),count('newCustomers','New customers'),count('averageOrderCount','Avg orders per customer'),count('repeatRate','Repeat customer rate (%)')], customerActivity ? [customerActivity] : []),
+    section('Most Active Customers', [column('name','Customer','text',30),count('orders'),money('total','Total spent'),column('preferred_channel','Preferred channel')], customerActivity?.mostActive),
   ];
 }
 

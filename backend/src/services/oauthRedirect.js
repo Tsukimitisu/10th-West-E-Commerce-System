@@ -2,7 +2,7 @@ import { resolveFrontendOrigin } from '../config/frontend.js';
 
 const REASONS = new Set(['state_mismatch', 'profile_missing_email', 'email_not_verified',
   'user_create_failed', 'account_link_failed', 'session_save_failed', 'callback_failed',
-  'access_denied', 'not_configured', 'invalid_client', 'redirect_uri_mismatch', 'account_deactivated']);
+  'access_denied', 'not_configured', 'invalid_client', 'redirect_uri_mismatch', 'account_deactivated', 'account_locked']);
 
 export function redirectOAuthResult(res, provider, reason = null) {
   const safeProvider = provider === 'facebook' ? 'facebook' : 'google';

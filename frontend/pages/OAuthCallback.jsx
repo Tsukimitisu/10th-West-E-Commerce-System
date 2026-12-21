@@ -8,6 +8,7 @@ const trace = (event, details = {}) => console.info(event, details);
 
 const OAUTH_ERROR_MESSAGES = {
   access_denied: 'Google sign in was cancelled.',
+  account_locked: 'This account is locked. Try again later or contact support.',
   account_deactivated: 'This account is deactivated. Please contact support.',
   google_not_configured: 'Google sign in is not available right now.',
   google_failed: 'Google sign in failed. Please try again.',
@@ -107,7 +108,7 @@ const OAuthCallback = ({ onLogin }) => {
       clearOAuthCallbackQuery();
       const reasons = { state_mismatch: 'oauth_invalid_state', profile_missing_email: 'oauth_missing_email',
         email_not_verified: 'oauth_unverified_email', account_link_failed: 'oauth_account_conflict', session_save_failed: 'oauth_session_failed',
-        account_deactivated: 'account_deactivated', access_denied: 'access_denied' };
+        account_locked: 'account_locked', account_deactivated: 'account_deactivated', access_denied: 'access_denied' };
       setDisplayError(getOAuthErrorMessage(error || reasons[reason] || `${provider}_failed`, provider));
       return () => { cancelled = true; };
     }

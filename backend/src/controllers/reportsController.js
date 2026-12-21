@@ -1,3 +1,4 @@
+import { resolveStoreSellingPrice, roundCurrency } from '../services/catalogPricing.js';
 import pool from '../config/database.js';
 import { isDatabaseConnectivityError, shouldUseDatabaseReadFallback, supabaseRestFetch } from '../services/supabaseRest.js';
 
@@ -81,7 +82,8 @@ const getReportOrdersFallback = async (filters = {}) => {
 
 const getProductsFallback = async () => {
   const products = await supabaseRestFetch('products', {
-    select: 'id,name,part_number,image,price,buying_price,stock_quantity,low_stock_threshold,category_id,categories(name)',
+    is_deleted: 'is.false',
+    select: 'id,name,sku,part_number,image,price,store_selling_price,buying_price,stock_quantity,low_stock_threshold,category_id,categories(name)',
     limit: 5000,
   }).catch((error) => {
     console.error('Reports products Supabase REST fallback error:', error);
@@ -127,17 +129,32 @@ const salesReportFallback = async ({ range = 'daily', start_date, end_date } = {
   };
 };
 
-const stockLevelsFallback = async () => {
-  const products = await getProductsFallback();
+const stockLevelsFallback = async () => summarizeStock(await getProductsFallback());
+const summarizeStock = (products) => {
+  const lowStock = [];
+  const inventoryValue = priceOf => {
+    let total = 0;
+    for (const product of products) {
+      if (!toNumber(product.stock_quantity)) continue;
+      const price = priceOf(product);
+      if (price == null) return null;
+      total += product.stock_quantity * price;
+    }
+    return roundCurrency(total);
+  };
   const totalStock = products.reduce((sum, product) => sum + toNumber(product.stock_quantity), 0);
   const byCategory = new Map();
 
   products.forEach((product) => {
-    const category = product.categories?.name || product.category_name || 'Uncategorized';
+    const category = (product.categories?.name || product.category_name)?.trim() || 'No category assigned';
     const current = byCategory.get(category) || { category, product_count: 0, total_stock: 0, low_stock_items: 0 };
     current.product_count += 1;
     current.total_stock += toNumber(product.stock_quantity);
-    if (toNumber(product.stock_quantity) <= toNumber(product.low_stock_threshold)) current.low_stock_items += 1;
+    if (toNumber(product.stock_quantity) <= toNumber(product.low_stock_threshold)) {
+      current.low_stock_items += 1;
+      lowStock.push({ name: product.name, sku: product.sku || product.part_number, category,
+        stock: toNumber(product.stock_quantity), threshold: product.low_stock_threshold });
+    }
     byCategory.set(category, current);
   });
 
@@ -148,9 +165,10 @@ const stockLevelsFallback = async () => {
       out_of_stock_count: products.filter((product) => toNumber(product.stock_quantity) === 0).length,
       low_stock_count: products.filter((product) => toNumber(product.stock_quantity) > 0 && toNumber(product.stock_quantity) <= toNumber(product.low_stock_threshold)).length,
       in_stock_count: products.filter((product) => toNumber(product.stock_quantity) > toNumber(product.low_stock_threshold)).length,
-      total_inventory_value: products.reduce((sum, product) => sum + (toNumber(product.stock_quantity) * toNumber(product.buying_price)), 0),
-      potential_revenue: products.reduce((sum, product) => sum + (toNumber(product.stock_quantity) * toNumber(product.price)), 0),
+      total_inventory_value: inventoryValue(p => p.buying_price),
+      potential_revenue: inventoryValue(resolveStoreSellingPrice),
     },
+    low_stock: lowStock.sort((a, b) => a.stock - b.stock),
     by_category: Array.from(byCategory.values()).sort((a, b) => b.total_stock - a.total_stock),
   };
 };
@@ -172,20 +190,28 @@ const topProductsFallback = async ({ limit = 10, range, start_date, end_date } =
       part_number: product?.part_number || item.sku_snapshot || null,
       category_name: product?.categories?.name || product?.category_name || 'Archived',
       order_count: 0,
+      estimated_profit: 0,
       total_sold: 0,
       quantity_sold: 0,
       total_revenue: 0,
     };
-    current.order_count += 1;
+    current.orderIds ??= new Set();
+    current.orderIds.add(item.order_id);
+    current.order_count = current.orderIds.size;
     current.total_sold += toNumber(item.quantity);
     current.quantity_sold += toNumber(item.quantity);
-    current.total_revenue += toNumber(item.product_price || product?.price) * toNumber(item.quantity);
+    if (item.unit_cost_snapshot == null || item.product_price == null) current.estimated_profit = null;
+    else if (current.estimated_profit != null) current.estimated_profit += (item.product_price - item.unit_cost_snapshot) * item.quantity;
+    current.total_revenue += toNumber(item.product_price) * toNumber(item.quantity);
     totals.set(productId, current);
   });
 
-  return Array.from(totals.values())
-    .sort((a, b) => b.total_sold - a.total_sold)
-    .slice(0, Math.max(1, Number.parseInt(limit, 10) || 10));
+  return Array.from(totals.values()).map(row => {
+    delete row.orderIds;
+    row.margin = row.estimated_profit != null && row.total_revenue > 0 ? 100 * row.estimated_profit / row.total_revenue : null;
+    return row;
+  }).sort((a, b) => b.total_sold - a.total_sold)
+    .slice(0, limit === 'all' ? totals.size : Math.max(1, Number.parseInt(limit, 10) || 10));
 };
 
 const dailyTrendFallback = async (filters) => {
@@ -195,7 +221,9 @@ const dailyTrendFallback = async (filters) => {
   orders.forEach((order) => {
     const key = businessClock.format(new Date(order.created_at)).slice(0, 10);
     const current = grouped.get(key) || { date: key, order_count: 0, revenue: 0, online_orders: 0, pos_orders: 0 };
-    current.order_count += 1;
+    current.orderIds ??= new Set();
+    current.orderIds.add(item.order_id);
+    current.order_count = current.orderIds.size;
     current.revenue += toNumber(order.total_amount);
     if (order.source === 'online') current.online_orders += 1;
     if (order.source === 'pos') current.pos_orders += 1;
@@ -207,25 +235,18 @@ const dailyTrendFallback = async (filters) => {
 
 const profitReportFallback = async ({ range, start_date, end_date } = {}) => {
   const orders = await getReportOrdersFallback({ range, start_date, end_date });
-  const orderIds = orders.map((order) => Number(order.id)).filter(Boolean);
-  const items = await getOrderItemsFallback(orderIds);
-  const totalRevenue = orders.reduce((sum, order) => sum + toNumber(order.total_amount), 0);
-  const missingCostLines = items.filter((item) => item.unit_cost_snapshot === null || item.unit_cost_snapshot === undefined).length;
-  const totalCost = items.reduce((sum, item) => sum + (toNumber(item.quantity) * toNumber(item.unit_cost_snapshot)), 0);
-  const totalDiscounts = orders.reduce((sum, order) => sum + toNumber(order.discount_amount), 0);
-  const profitExact = missingCostLines === 0;
-  const grossProfit = profitExact ? totalRevenue - totalCost : null;
-
+  // REST order reads omit return-state orders and cannot prove settled refunds.
+  // Preserve the available sales totals without publishing an exact profit.
   return {
     total_orders: orders.length,
-    total_revenue: totalRevenue,
-    total_cost: profitExact ? totalCost : null,
-    gross_profit: grossProfit,
-    profit_margin: profitExact && totalRevenue > 0 ? Number(((grossProfit / totalRevenue) * 100).toFixed(2)) : null,
-    total_discounts: totalDiscounts,
-    net_profit: grossProfit,
-    profit_exact: profitExact,
-    missing_cost_lines: missingCostLines,
+    total_revenue: orders.reduce((sum, order) => sum + toNumber(order.total_amount), 0),
+    total_discounts: orders.reduce((sum, order) => sum + toNumber(order.discount_amount), 0),
+    total_cost: null,
+    gross_profit: null,
+    profit_margin: null,
+    net_profit: null,
+    profit_exact: false,
+    incomplete: true,
     business_time_zone: BUSINESS_TIME_ZONE,
   };
 };
@@ -257,6 +278,35 @@ export const getSalesReport = async (req, res) => {
     `, dateFilter.params);
 
     const stats = result.rows[0];
+    const localNow = '(NOW() AT TIME ZONE $1)';
+    const custom = start_date && end_date;
+    const start = custom ? '$2::date::timestamp' : dateFilter.params.length === 1
+      ? `date_trunc('day', ${localNow})` : `${localNow} - $2::int * INTERVAL '1 day'`;
+    const length = custom ? '($3::date - $2::date + 1)' : dateFilter.params.length === 1 ? '1' : '$2::int';
+    const breakdown = await pool.query(`
+      SELECT o.status::text AS status, lower(o.payment_method::text) AS method,
+             COUNT(*)::int AS orders, SUM(o.total_amount) FILTER (WHERE ${recognizedSaleSql('o')}) AS revenue
+      FROM orders o WHERE COALESCE(o.integrity_status, 'valid') = 'valid'
+        AND EXISTS (SELECT 1 FROM order_items i WHERE i.order_id=o.id)
+        ${dateFilter.sql}
+      GROUP BY 1,2
+    `, dateFilter.params);
+    const prior = await pool.query(`
+      SELECT COALESCE(SUM(o.total_amount),0) AS revenue FROM orders o
+      WHERE ${recognizedSaleSql('o')}
+        AND o.created_at >= ((${start} - ${length} * INTERVAL '1 day') AT TIME ZONE $1)
+        AND o.created_at < ((${start}) AT TIME ZONE $1)
+    `, dateFilter.params);
+    const counts = { paid: 0, pending: 0, cancelled: 0, other: 0 };
+    const payments = new Map();
+    for (const { status, orders, method, revenue } of breakdown.rows) {
+      if (['paid','delivered','completed'].includes(status)) counts.paid += orders;
+      else if (['pending','payment_pending','processing','packed','ready_for_pickup','shipped','out_for_delivery'].includes(status)) counts.pending += orders;
+      else if (status === 'cancelled') counts.cancelled += orders;
+      else counts.other += orders;
+      const key = method || 'unspecified';
+      if (revenue != null) payments.set(key, roundCurrency((payments.get(key) || 0) + Number(revenue)));
+    }
 
     res.json({
       range,
@@ -269,6 +319,9 @@ export const getSalesReport = async (req, res) => {
       online_orders: parseInt(stats.online_orders),
       pos_orders: parseInt(stats.pos_orders),
       online_revenue: parseFloat(stats.online_revenue),
+      previous_revenue: Number(prior.rows[0].revenue),
+      status_counts: counts,
+      payment_totals: Object.fromEntries(payments),
       pos_revenue: parseFloat(stats.pos_revenue)
     });
   } catch (error) {
@@ -335,49 +388,12 @@ export const getStockLevelsReport = async (req, res) => {
     }
 
     const result = await pool.query(`
-      SELECT 
-        COUNT(*) as total_products,
-        COALESCE(SUM(stock_quantity), 0) as total_stock,
-        COUNT(CASE WHEN stock_quantity = 0 THEN 1 END) as out_of_stock_count,
-        COUNT(CASE WHEN stock_quantity > 0 AND stock_quantity <= low_stock_threshold THEN 1 END) as low_stock_count,
-        COUNT(CASE WHEN stock_quantity > low_stock_threshold THEN 1 END) as in_stock_count,
-        COALESCE(SUM(stock_quantity * buying_price), 0) as total_inventory_value,
-        COALESCE(SUM(stock_quantity * price), 0) as potential_revenue
-      FROM products
+      SELECT p.name, p.sku, p.part_number, p.stock_quantity, p.low_stock_threshold, p.buying_price,
+             p.price, p.store_selling_price, c.name AS category_name
+      FROM products p LEFT JOIN categories c ON c.id=p.category_id
+      WHERE COALESCE(p.is_deleted,false)=false ORDER BY p.name
     `);
-
-    const stats = result.rows[0];
-
-    // Get category breakdown
-    const categoryResult = await pool.query(`
-      SELECT 
-        c.name as category,
-        COUNT(p.id) as product_count,
-        COALESCE(SUM(p.stock_quantity), 0) as total_stock,
-        COUNT(CASE WHEN p.stock_quantity <= p.low_stock_threshold THEN 1 END) as low_stock_items
-      FROM products p
-      LEFT JOIN categories c ON p.category_id = c.id
-      GROUP BY c.name
-      ORDER BY total_stock DESC
-    `);
-
-    res.json({
-      overview: {
-        total_products: parseInt(stats.total_products),
-        total_stock: parseInt(stats.total_stock),
-        out_of_stock_count: parseInt(stats.out_of_stock_count),
-        low_stock_count: parseInt(stats.low_stock_count),
-        in_stock_count: parseInt(stats.in_stock_count),
-        total_inventory_value: parseFloat(stats.total_inventory_value),
-        potential_revenue: parseFloat(stats.potential_revenue)
-      },
-      by_category: categoryResult.rows.map(row => ({
-        category: row.category || 'Uncategorized',
-        product_count: parseInt(row.product_count),
-        total_stock: parseInt(row.total_stock),
-        low_stock_items: parseInt(row.low_stock_items)
-      }))
-    });
+    res.json(summarizeStock(result.rows));
   } catch (error) {
     console.error('Stock levels report error:', error);
     if (isDatabaseConnectivityError(error)) {
@@ -398,38 +414,57 @@ export const getTopProducts = async (req, res) => {
 
     const dateFilter = buildDateFilter({ range, startDate: start_date, endDate: end_date, startIndex: 2 });
 
+    const all = limit === 'all';
     const result = await pool.query(`
-      SELECT 
-        oi.product_id AS id,
-        COALESCE(p.name, MAX(oi.product_name)) AS name,
-        COALESCE(p.part_number, MAX(oi.sku_snapshot)) AS part_number,
-        MAX(p.image) AS image,
-        p.price,
-        p.stock_quantity,
-        c.name as category_name,
-        COUNT(oi.id) as order_count,
-        SUM(oi.quantity) as total_sold,
-        SUM(oi.product_price * oi.quantity) as total_revenue
-      FROM order_items oi
-      LEFT JOIN products p ON oi.product_id = p.id
-      LEFT JOIN categories c ON p.category_id = c.id
-      JOIN orders o ON oi.order_id = o.id
-      WHERE ${recognizedSaleSql('o')}
-      ${dateFilter.sql}
-      GROUP BY oi.product_id, p.name, p.part_number, p.price, p.stock_quantity, c.name
-      ORDER BY total_sold DESC
-      LIMIT $1
-    `, [limit, ...dateFilter.params]);
+      WITH lines AS (
+        SELECT oi.* FROM order_items oi JOIN orders o ON oi.order_id = o.id
+        WHERE ${recognizedSaleSql('o')} ${dateFilter.sql}
+      ), totals AS (
+        SELECT oi.product_id AS id,
+          COALESCE(p.name, MAX(oi.product_name)) AS name,
+          COALESCE(p.part_number, MAX(oi.sku_snapshot)) AS part_number,
+          MAX(p.image) AS image, p.price, p.stock_quantity, c.name AS category_name,
+          COALESCE(m.model_name,p.motorcycle_model) AS motorcycle_model,
+          CASE WHEN GROUPING(oi.variant_name_snapshot)=0 THEN oi.variant_name_snapshot END AS variant,
+          COUNT(DISTINCT oi.order_id) AS order_count, SUM(oi.quantity) AS total_sold,
+          SUM(oi.product_price * oi.quantity) AS total_revenue,
+          CASE WHEN COUNT(*) FILTER (WHERE oi.unit_cost_snapshot IS NULL OR oi.product_price IS NULL)=0
+            THEN SUM((oi.product_price-oi.unit_cost_snapshot)*oi.quantity) END AS estimated_profit
+        FROM lines oi LEFT JOIN products p ON oi.product_id = p.id
+        LEFT JOIN categories c ON p.category_id=c.id
+        LEFT JOIN motorcycle_models m ON m.id=p.motorcycle_model_id
+        GROUP BY oi.product_id,p.id,c.name,m.model_name,GROUPING SETS ((),(oi.variant_name_snapshot))
+        HAVING GROUPING(oi.variant_name_snapshot)=1 OR
+          ($1::int IS NULL AND NULLIF(trim(oi.variant_name_snapshot),'') IS NOT NULL)
+        UNION ALL
+        SELECT p.id,p.name,p.part_number,p.image,p.price,p.stock_quantity,c.name,
+          COALESCE(m.model_name,p.motorcycle_model),NULL,0,0,0,NULL
+        FROM products p LEFT JOIN categories c ON p.category_id=c.id
+        LEFT JOIN motorcycle_models m ON m.id=p.motorcycle_model_id
+        WHERE $1::int IS NULL AND COALESCE(p.is_deleted,false)=false
+          AND NOT EXISTS (SELECT 1 FROM lines WHERE product_id=p.id)
+      )
+      SELECT * FROM totals ORDER BY total_sold DESC, name, variant NULLS FIRST LIMIT $1
+    `, [all ? null : limit, ...dateFilter.params]);
 
-    res.json(result.rows.map(row => ({
+    const rows = result.rows.map(row => ({
       ...row,
       stock_quantity: toNumber(row.stock_quantity),
       price: toNumber(row.price),
       order_count: parseInt(row.order_count),
       total_sold: parseInt(row.total_sold),
       quantity_sold: parseInt(row.total_sold),
-      total_revenue: parseFloat(row.total_revenue)
-    })));
+      total_revenue: parseFloat(row.total_revenue),
+      estimated_profit: row.estimated_profit == null ? null : Number(row.estimated_profit),
+      margin: row.estimated_profit != null && row.total_revenue > 0 ? 100 * row.estimated_profit / row.total_revenue : null,
+    }));
+    const variants = new Map();
+    for (const row of rows) {
+      if (!row.variant) continue;
+      if (!variants.has(row.id)) variants.set(row.id, []);
+      variants.get(row.id).push(row);
+    }
+    res.json(rows.filter(row => !row.variant).map(row => ({ ...row, variants: variants.get(row.id) || [] })));
   } catch (error) {
     console.error('Top products error:', error);
     if (isDatabaseConnectivityError(error)) {
@@ -485,6 +520,15 @@ export const getDailySalesTrend = async (req, res) => {
 };
 
 // Get profit report (considering buying price)
+// Return workflows replace delivered with a return/refund status. Keep those
+// orders in their original sale period, excluding voids and unpaid attempts.
+const returnedSaleSql = `o.status::text IN ('return_requested','return_approved','return_rejected','returned',
+  'refund_processing','partially_refunded','refunded')
+  AND (o.payment_status::text IN ('paid','partially_refunded','refunded')
+       OR (o.status::text='refund_processing' AND o.payment_status::text='processing'))
+  AND o.voided_at IS NULL AND COALESCE(o.integrity_status,'valid')='valid'
+  AND EXISTS (SELECT 1 FROM order_items i WHERE i.order_id=o.id)`;
+
 export const getProfitReport = async (req, res) => {
   const { range = '30d', start_date, end_date } = req.query;
 
@@ -497,13 +541,17 @@ export const getProfitReport = async (req, res) => {
 
     const result = await pool.query(`
       WITH valid_orders AS (
-        SELECT o.id, o.total_amount, o.discount_amount
+        SELECT o.id, o.total_amount, o.discount_amount,
+               CASE WHEN o.payment_status::text='refunded' THEN o.total_amount ELSE COALESCE((
+                 SELECT SUM(f.amount) FROM returns r JOIN refunds f ON f.return_id=r.id
+                 WHERE r.order_id=o.id AND f.status::text IN ('succeeded','completed','paid')
+               ),0) END AS refunds
         FROM orders o
-        WHERE ${recognizedSaleSql('o')}
+        WHERE ((${recognizedSaleSql('o')}) OR (${returnedSaleSql}))
           ${dateFilter.sql}
       ), item_costs AS (
         SELECT oi.order_id,
-               SUM(oi.quantity * oi.unit_cost_snapshot) AS order_cost,
+               SUM((oi.quantity - COALESCE(oi.returned_quantity,0)) * oi.unit_cost_snapshot) AS order_cost,
                COUNT(*) FILTER (WHERE oi.unit_cost_snapshot IS NULL)::int AS missing_cost_lines
         FROM order_items oi
         WHERE oi.order_id IN (SELECT id FROM valid_orders)
@@ -511,6 +559,7 @@ export const getProfitReport = async (req, res) => {
       )
       SELECT COUNT(*) AS total_orders,
              COALESCE(SUM(vo.total_amount), 0) AS total_revenue,
+             COALESCE(SUM(vo.refunds), 0) AS refunds,
              COALESCE(SUM(ic.order_cost), 0) AS known_total_cost,
              COALESCE(SUM(ic.missing_cost_lines), 0)::int AS missing_cost_lines,
              COALESCE(SUM(vo.discount_amount), 0) AS total_discounts
@@ -519,16 +568,20 @@ export const getProfitReport = async (req, res) => {
     `, dateFilter.params);
 
     const stats = result.rows[0];
-    const revenue = parseFloat(stats.total_revenue);
+    const refunds = Number(stats.refunds);
+    const revenue = roundCurrency(Number(stats.total_revenue) - refunds);
     const missingCostLines = parseInt(stats.missing_cost_lines);
     const profitExact = missingCostLines === 0;
     const cost = profitExact ? parseFloat(stats.known_total_cost) : null;
-    const profit = profitExact ? revenue - cost : null;
+    const profit = profitExact ? roundCurrency(revenue - cost) : null;
     const margin = profitExact && revenue > 0 ? ((profit / revenue) * 100) : null;
 
     res.json({
       total_orders: parseInt(stats.total_orders),
-      total_revenue: revenue,
+      total_revenue: Number(stats.total_revenue),
+      gross_revenue: roundCurrency(Number(stats.total_revenue) + Number(stats.total_discounts)),
+      refunds,
+      net_revenue: revenue,
       total_cost: cost,
       gross_profit: profit,
       profit_margin: margin === null ? null : parseFloat(margin.toFixed(2)),
@@ -561,7 +614,7 @@ export const getPosSalesReport = async (req, res) => {
       LEFT JOIN users customer ON customer.id = o.user_id
       JOIN LATERAL (
         SELECT COUNT(*)::int AS item_lines, SUM(oi.quantity)::int AS units,
-               STRING_AGG(CONCAT_WS(' ', oi.product_name, NULLIF(oi.variant_name_snapshot, ''), '×' || oi.quantity), ', ' ORDER BY oi.id) AS items
+               STRING_AGG(CONCAT_WS(' ', oi.product_name, NULLIF(oi.variant_name_snapshot, ''), 'Ã—' || oi.quantity), ', ' ORDER BY oi.id) AS items
         FROM order_items oi WHERE oi.order_id = o.id HAVING COUNT(*) > 0
       ) lines ON true
       LEFT JOIN LATERAL (
@@ -618,10 +671,14 @@ export const getReturnRefundReport = async (req, res) => {
     const dateFilter = buildDateFilter({ range, startDate: start_date, endDate: end_date, alias: 'r' });
     const result = await pool.query(`
       SELECT r.id, r.order_id, r.status, r.return_type, r.reason, r.refund_amount,
-             r.created_at, rf.status AS refund_status, rf.amount AS processed_refund,
+             r.created_at, rf.status AS refund_status, rf.settled AS processed_refund,
              rf.method AS refund_method, rf.processed_at
       FROM returns r
-      LEFT JOIN refunds rf ON rf.return_id = r.id
+      LEFT JOIN LATERAL (
+        SELECT f.*, SUM(f.amount) FILTER (WHERE f.status::text IN ('completed','paid','succeeded')) OVER() AS settled
+        FROM refunds f WHERE f.return_id=r.id
+        ORDER BY (f.status::text IN ('completed','paid','succeeded')) DESC NULLS LAST, f.id DESC LIMIT 1
+      ) rf ON true
       WHERE 1=1 ${dateFilter.sql}
       ORDER BY r.created_at DESC
     `, dateFilter.params);
@@ -630,8 +687,32 @@ export const getReturnRefundReport = async (req, res) => {
       refund_amount: toNumber(row.refund_amount),
       processed_refund: toNumber(row.processed_refund),
     }));
+    const orderFilter = buildDateFilter({ range, startDate: start_date, endDate: end_date });
+    const cohort = await pool.query(`
+      SELECT COUNT(*)::int AS eligible, COUNT(*) FILTER (WHERE EXISTS (
+        SELECT 1 FROM returns r WHERE r.order_id=o.id AND r.status::text IN ('received','refunded','refund_processing','manual_review')
+      ))::int AS returned
+      FROM orders o WHERE ((o.status='delivered' AND ${recognizedSaleSql('o')}) OR (${returnedSaleSql}))
+      ${orderFilter.sql}
+    `, orderFilter.params);
+    const { eligible, returned } = cohort.rows[0];
+    const products = await pool.query(`
+      SELECT MAX(oi.product_name) AS name, SUM(ri.quantity)::int AS quantity
+      FROM returns r JOIN return_items ri ON ri.return_id=r.id JOIN order_items oi ON oi.id=ri.order_item_id
+      WHERE r.status::text IN ('received','refunded','refund_processing','manual_review') ${dateFilter.sql}
+      GROUP BY oi.product_id, CASE WHEN oi.product_id IS NULL THEN oi.product_name END
+      ORDER BY quantity DESC, name LIMIT 10
+    `, dateFilter.params);
+    const reasons = new Map();
+    for (const row of rows) {
+      const reason = row.reason?.trim() || 'Unspecified';
+      reasons.set(reason, (reasons.get(reason) || 0) + 1);
+    }
     return res.json({
       range,
+      return_rate: eligible ? 100 * returned / eligible : null,
+      top_products: products.rows,
+      reasons: Object.fromEntries(reasons),
       total_returns: rows.length,
       pending_returns: rows.filter((row) => ['pending', 'requested'].includes(row.status)).length,
       approved_returns: rows.filter((row) => row.status === 'approved').length,
@@ -659,6 +740,8 @@ export const getCustomerAnalytics = async (req, res) => {
       WITH customer_sales AS (
         SELECT o.user_id,
                MIN(o.created_at) AS first_period_order_at,
+               COUNT(*) FILTER (WHERE o.source='online')::int AS online,
+               COUNT(*) FILTER (WHERE o.source='pos')::int AS pos,
                COUNT(*)::int AS order_count,
                COALESCE(SUM(o.total_amount), 0) AS recognized_revenue
         FROM orders o
@@ -680,6 +763,8 @@ export const getCustomerAnalytics = async (req, res) => {
                COUNT(*) FILTER (
                  WHERE (cs.first_order_at AT TIME ZONE $1) >= date_trunc('month', NOW() AT TIME ZONE $1)
                ) OVER()::int AS new_this_month,
+               COUNT(*) FILTER (WHERE cs.first_order_at=cs.first_period_order_at) OVER()::int AS new_customers,
+               COUNT(*) FILTER (WHERE cs.order_count>1) OVER()::int AS repeat_customers,
                AVG(cs.order_count) OVER() AS average_order_count
         FROM customer_history cs
         JOIN users u ON u.id=cs.user_id
@@ -693,12 +778,15 @@ export const getCustomerAnalytics = async (req, res) => {
     return res.json({
       total: toNumber(first?.total_customers),
       new_this_month: toNumber(first?.new_this_month),
+      new_customers: toNumber(first?.new_customers),
+      repeat_rate: first ? 100 * first.repeat_customers / first.total_customers : null,
       average_order_count: toNumber(first?.average_order_count),
       business_time_zone: BUSINESS_TIME_ZONE,
       most_active: result.rows.map((row) => ({
         id: row.user_id,
         name: row.name || row.email || `Customer #${row.user_id}`,
         orders: toNumber(row.order_count),
+        preferred_channel: row.online === row.pos ? (row.online ? 'Tie' : 'Unknown') : row.online > row.pos ? 'Online' : 'POS',
         total: toNumber(row.recognized_revenue),
         first_order_at: row.first_order_at,
       })),

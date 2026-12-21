@@ -116,16 +116,16 @@ export function buildReportWorkbook({ title, sections, generatedAt, rangeLabel }
 
   const byTitle = new Map(sections.map(section => [section.title, section]));
   let nextRow = 6;
-  for (const name of ['Sales Summary', 'Profit and Loss', 'POS Summary', 'POS payment totals', 'Customer Activity', 'Most Active Customers']) {
+  for (const name of ['Sales Summary', 'Order status', 'Sales by payment method', 'Profit and Loss', 'POS Summary', 'POS payment totals', 'Customer Activity', 'Most Active Customers']) {
     nextRow = writeTable(summary, byTitle.get(name), nextRow, { heading: true });
   }
 
   for (const [name, tableNames] of [
     ['Sales Trend', ['Sales Trend']],
     ['Top Products', ['Top Products']],
-    ['Inventory Stock', ['Current Inventory', 'Inventory Stock']],
+    ['Inventory Stock', ['Current Inventory', 'Low and out of stock', 'Inventory Stock']],
     ['POS Transactions', ['POS transactions']],
-    ['Returns and Refunds', ['Returns Summary', 'Returns and Refunds']],
+    ['Returns and Refunds', ['Returns Summary', 'Return reasons', 'Top returned products', 'Returns and Refunds']],
   ]) {
     const sheet = workbook.addWorksheet(name);
     let row = 1;

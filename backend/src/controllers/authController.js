@@ -1398,6 +1398,7 @@ const googleOAuthFailureReason = (error) => {
 
 const googleOAuthFailureQueryReason = (error) => {
   switch (error?.code) {
+    case 'OAUTH_ACCOUNT_LOCKED': return 'account_locked';
     case 'OAUTH_ACCOUNT_DEACTIVATED': return 'account_deactivated';
     case 'OAUTH_EMAIL_REQUIRED': return 'profile_missing_email';
     case 'OAUTH_EMAIL_UNVERIFIED': return 'email_not_verified';
@@ -1422,6 +1423,7 @@ const facebookOAuthFailureReason = (error) => {
 
 const facebookOAuthFailureQueryReason = (error) => {
   switch (error?.code) {
+    case 'OAUTH_ACCOUNT_LOCKED': return 'account_locked';
     case 'OAUTH_ACCOUNT_DEACTIVATED': return 'account_deactivated';
     case 'OAUTH_EMAIL_REQUIRED': return 'profile_missing_email';
     case 'OAUTH_EMAIL_UNVERIFIED': return 'profile_missing_email';

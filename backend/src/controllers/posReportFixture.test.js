@@ -93,6 +93,9 @@ test('trend and customer activity use the same inclusive business dates as the P
   assert.deepEqual(twoDays.map(({ revenue }) => revenue), [110, 90]);
   const twoDayCustomers = await run(getCustomerAnalytics, '2026-12-01', '2026-12-02');
   assert.equal(twoDayCustomers.total, 2);
+  assert.equal(twoDayCustomers.repeat_rate, 50);
+  assert.equal(twoDayCustomers.new_customers, 1);
+  assert.deepEqual(twoDayCustomers.most_active.map(c => c.preferred_channel), ['Tie', 'POS']);
   assert.equal(twoDayCustomers.average_order_count, 1.5);
   assert.deepEqual(await run(getDailySalesTrend, '2026-11-01', '2026-11-08'), []);
   assert.deepEqual((await run(getCustomerAnalytics, '2026-11-01', '2026-11-08')).most_active, []);

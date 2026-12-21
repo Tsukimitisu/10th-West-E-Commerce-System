@@ -1,3 +1,5 @@
+import { loginLock } from './loginLockout.js';
+
 const SUPPORTED_PROVIDERS = new Set(['google', 'facebook']);
 const EMAIL_PATTERN = /^(?=.{1,254}$)[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
@@ -56,6 +58,9 @@ export const normalizeOAuthIdentity = (identity = {}) => {
 const assertCustomerAvailable = (user) => {
   if (!user || user.role !== 'customer') {
     throw new OAuthAccountError('OAUTH_ACCOUNT_CONFLICT', 'This account cannot be linked through customer login.');
+  }
+  if (loginLock(user)) {
+    throw new OAuthAccountError('OAUTH_ACCOUNT_LOCKED', 'This account is locked.');
   }
   if (!user.is_active || user.is_deleted) {
     throw new OAuthAccountError('OAUTH_ACCOUNT_DEACTIVATED', 'This account is unavailable.');

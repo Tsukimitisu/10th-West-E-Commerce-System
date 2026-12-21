@@ -78,6 +78,20 @@ const fixture = async (settings = {}) => {
   return { user, queries, sessions, request, settings };
 };
 
+test('correct password cannot bypass a stored lock even with no failed attempts', async () => {
+  const f = await fixture();
+  for (const fields of [
+    { locked_until: new Date(Date.now() + 60000) },
+    { locked_until: null, login_security_locked_at: new Date(), login_lock_stage: 3 },
+  ]) {
+    Object.assign(f.user, fields);
+    const res = response();
+    await auth.login(f.request(), res);
+    assert.equal(res.statusCode, 429);
+    assert.equal(f.sessions.size, 0);
+  }
+});
+
 test('saved lockout threshold/duration apply; attempts below threshold remain unlocked and lock expires', async () => {
   const f = await fixture({ max_login_attempts: '2', lockout_duration_minutes: '7' });
   await auth.login(f.request('wrong'), response()); assert.equal(f.user.login_attempts, 1); assert.equal(f.user.locked_until, null);

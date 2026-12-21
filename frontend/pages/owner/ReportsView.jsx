@@ -16,6 +16,70 @@ const formatReportDate = (value) => {
   return Number.isNaN(date.getTime()) ? String(value ?? '') : date.toLocaleDateString('en-PH', { month: 'short', day: 'numeric', timeZone: 'Asia/Manila' });
 };
 
+const money = value => value == null ? 'Unavailable' : pesos.format(value);
+const percent = value => value == null ? 'N/A' : Number(value).toFixed(2) + '%';
+const methodLabel = key => ({ cash: 'Cash', gcash: 'GCash', cod: 'COD', ewallet: 'E-wallet' }[key] || key.replaceAll('_', ' '));
+
+function ReportTable({ title, headings, rows }) {
+  if (!rows.length) return null;
+  return <ChartCard title={title}>
+    <div tabIndex={0} className="max-h-96 overflow-auto">
+      <table className="w-full text-left text-sm">
+        <thead className="sticky top-0 bg-slate-50"><tr>{headings.map(h => <th key={h} className="whitespace-nowrap p-3">{h}</th>)}</tr></thead>
+        <tbody>{rows.map((row, i) => <tr key={i} className="border-b border-slate-200">
+          {row.map((value, j) => <td key={headings[j]} className="p-3">{value ?? 'Unavailable'}</td>)}
+        </tr>)}</tbody>
+      </table>
+    </div>
+  </ChartCard>;
+}
+
+const productFields = { category_name: 'Category', motorcycle_model: 'Motorcycle model', variant: 'Variant' };
+function ProductPerformance({ products }) {
+  const [filters, setFilters] = useState({});
+  const options = key => [...new Set(products.flatMap(p => key === 'variant'
+    ? (p.variants || []).map(v => v.variant) : [p[key]]).filter(Boolean))].sort();
+  const rows = products.filter(p => (!filters.category_name || p.category_name === filters.category_name)
+      && (!filters.motorcycle_model || p.motorcycle_model === filters.motorcycle_model))
+    .map(p => filters.variant ? p.variants?.find(v => v.variant === filters.variant) : p)
+    .filter(p => p && (filters.movement === 'zero' ? !p.quantity_sold : filters.movement !== 'slow' || p.quantity_sold > 0));
+  if (filters.movement === 'slow') rows.sort((a,b) => a.quantity_sold - b.quantity_sold);
+  const sold = rows.filter(p => p.quantity_sold > 0);
+  const change = key => event => setFilters({ ...filters, [key]: event.target.value });
+  return <>
+    <div className="flex flex-wrap gap-3">
+      {Object.entries(productFields).map(([key, label]) => <label key={key} className="grid min-w-0 gap-1 text-sm">{label}
+        <select className="min-h-11 min-w-0 rounded-md border px-2" onChange={change(key)}>
+          <option value="">All</option>{options(key).map(value => <option key={value}>{value}</option>)}
+        </select>
+      </label>)}
+      <label className="grid gap-1 text-sm">Sales movement
+        <select className="min-h-11 rounded-md border px-2" onChange={change('movement')}>
+          <option value="">All products</option><option value="slow">Slowest sellers first</option><option value="zero">Zero sales</option>
+        </select>
+      </label>
+    </div>
+    <p className="text-sm text-slate-600">Estimates use sale prices and recorded unit costs before order discounts. Slowest sellers rank by units sold, excluding zero sales.</p>
+    <ReportTable title="Product performance" headings={['Product', 'Part number', 'Order Count', 'Quantity Sold', 'Sales', 'Estimated profit', 'Margin']}
+      rows={rows.map(p => [p.name, p.part_number, p.order_count, p.quantity_sold, money(p.total_revenue), money(p.estimated_profit), percent(p.margin)])} />
+    {!rows.length && <p>No matching products.</p>}
+    {filters.movement !== 'zero' &&
+    <ChartCard title={filters.movement === 'slow' ? 'Slowest selling products' : 'Top Selling Products'}>
+      {sold.length > 0 ? (
+        <ResponsiveContainer width="100%" height={350}>
+          <BarChart data={sold.slice(0, 10)} layout="vertical">
+            <CartesianGrid strokeDasharray="3 3" stroke="#f3f4f6" />
+            <XAxis type="number" tick={{ fontSize: 10 }} stroke="#9ca3af" />
+            <YAxis dataKey="name" type="category" tick={{ fontSize: 10 }} stroke="#9ca3af" width={120} />
+            <Tooltip formatter={(v) => [v, 'Units Sold']} />
+            <Bar dataKey="quantity_sold" fill="#f36a21" radius={[0, 4, 4, 0]} />
+          </BarChart>
+        </ResponsiveContainer>
+      ) : <EmptyState title="No product sales in this period" description="Try a longer date range to see product performance." />}
+    </ChartCard>}
+  </>;
+}
+
 const ReportsView = () => {
   const [tab, setTab] = useState('sales');
   const [dateFilter, setDateFilter] = useState({ range: '30d' });
@@ -29,7 +93,7 @@ const ReportsView = () => {
   const [profitReport, setProfitReport] = useState(null);
   const [posReport, setPosReport] = useState(null);
   const [returnReport, setReturnReport] = useState(null);
-  const [customerActivity, setCustomerActivity] = useState({ total: 0, newThisMonth: 0, mostActive: [] });
+  const [customerActivity, setCustomerActivity] = useState({ total: 0, mostActive: [] });
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [warning, setWarning] = useState('');
@@ -55,7 +119,7 @@ const ReportsView = () => {
       const results = await Promise.allSettled([
         getSalesReport(range, appliedStart, appliedEnd),
         getSalesByChannel(range, appliedStart, appliedEnd),
-        getTopProducts(10, range, appliedStart, appliedEnd),
+        getTopProducts('all', range, appliedStart, appliedEnd),
         getDailySalesTrend(30, dateFilter),
         getStockLevelsReport(),
         getProfitReport(range, appliedStart, appliedEnd),
@@ -69,7 +133,7 @@ const ReportsView = () => {
         return;
       }
       if (results.some((result) => result.status === 'rejected')) {
-        setWarning('Some report sections could not be loaded. Values shown as zero may be incomplete. Retry to refresh the full report.');
+        setWarning('Some report sections could not be loaded. Retry to refresh the full report.');
       }
       const [sales, channels, top, trend, stock, profit, pos, returnsAndRefunds, customers] = results.map((result, index) => (
         result.status === 'fulfilled' ? result.value : [null, [], [], [], [], null, null, null, {}][index]
@@ -80,12 +144,14 @@ const ReportsView = () => {
         order_count: Number(row.order_count || 0),
       })) : []);
       setTopProducts(Array.isArray(top) ? top : []); setSalesTrend(Array.isArray(trend) ? trend : []);
+      if (profit?.incomplete) setWarning('Refund information is unavailable. Retry to load complete financial reports.');
       setStockReport(stock); setProfitReport(profit);
       setPosReport(pos); setReturnReport(returnsAndRefunds);
 
       setCustomerActivity({
         total: Number(customers?.total || 0),
-        newThisMonth: Number(customers?.new_this_month || 0),
+        newCustomers: customers?.new_customers,
+        repeatRate: customers?.repeat_rate,
         averageOrderCount: Number(customers?.average_order_count || 0),
         mostActive: Array.isArray(customers?.most_active) ? customers.most_active : [],
       });
@@ -107,12 +173,15 @@ const ReportsView = () => {
     { id: 'customers', label: 'Customers', icon: Users },
   ];
 
+  const previous = salesReport?.previous_revenue;
+  const trend = previous > 0 ? (salesReport.total_revenue / previous - 1) * 100 : null;
+  const counts = salesReport?.status_counts;
   const handleExport = async () => {
     setExportError('');
     setExporting(true);
     try {
       const report = ownerReportMetadata(dateFilter, posReport?.business_time_zone);
-      const sections = buildOwnerReportSections({ salesReport, salesTrend, topProducts, stockLevels, stockOverview: stockReport?.overview, profitReport, posReport, returnReport, customerActivity });
+      const sections = buildOwnerReportSections({ salesReport, salesTrend, topProducts, stockLevels, stockOverview: stockReport?.overview, lowStock: stockReport?.low_stock, trend, profitReport, posReport, returnReport, customerActivity });
       const { downloadWorkbook } = await import('../../utils/reportWorkbook.js');
       await downloadWorkbook({ ...report, sections });
     } catch { setExportError('The Excel report could not be downloaded. Please try again.'); }
@@ -175,10 +244,14 @@ const ReportsView = () => {
               {/* Sales KPIs */}
               <div className="ops-inline-kpis">
                 {[
-                  { label: 'Total Sales', value: `₱${(salesReport?.total_revenue || 0).toLocaleString()}`, color: 'bg-green-50 text-green-600' },
-                  { label: 'Orders', value: (salesReport?.total_orders || 0).toString(), color: 'bg-blue-50 text-blue-600' },
-                  { label: 'Avg Order', value: `₱${(salesReport?.average_order_value || 0).toFixed(0)}`, color: 'bg-slate-100 text-slate-700' },
-                  { label: 'POS Orders', value: (salesReport?.pos_orders || 0).toString(), color: 'bg-amber-50 text-amber-600' },
+                  { label: 'Total Sales', value: money(salesReport?.total_revenue) },
+                  { label: 'Orders', value: salesReport?.total_orders },
+                  { label: 'Avg Order', value: money(salesReport?.average_order_value) },
+                  { label: 'Online Orders', value: salesReport?.online_orders },
+                  { label: 'Online Revenue', value: money(salesReport?.online_revenue) },
+                  { label: 'POS Orders', value: salesReport?.pos_orders },
+                  { label: 'POS Revenue', value: money(salesReport?.pos_revenue) },
+                  { label: 'Sales vs previous period', value: percent(trend) },
                 ].map((kpi, i) => (
                   <div key={i} className="bg-white rounded-xl border border-slate-200 p-4">
                     <p className="text-xs text-gray-400 mb-1">{kpi.label}</p>
@@ -187,6 +260,13 @@ const ReportsView = () => {
                 ))}
               </div>
 
+              <div className="grid gap-4 lg:grid-cols-2">
+                {counts && <ReportTable title="Order status" headings={['Status','Orders']} rows={[
+                  ['Completed / paid', counts.paid], ['Pending / processing', counts.pending], ['Cancelled', counts.cancelled], ['Other', counts.other],
+                ]} />}
+                <ReportTable title="Sales by payment method" headings={['Method','Revenue']}
+                  rows={Object.entries(salesReport?.payment_totals || {}).map(([key, value]) => [methodLabel(key), money(value)])} />
+              </div>
               <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
                 <div className="lg:col-span-2">
                   <ChartCard title="Sales Trend">
@@ -196,7 +276,7 @@ const ReportsView = () => {
                         <CartesianGrid strokeDasharray="3 3" stroke="#f3f4f6" />
                         <XAxis dataKey="date" tickFormatter={formatReportDate} tick={{ fontSize: 10 }} stroke="#9ca3af" />
                         <YAxis tick={{ fontSize: 10 }} stroke="#9ca3af" />
-                        <Tooltip labelFormatter={formatReportDate} formatter={(v) => [`₱${Number(v).toLocaleString()}`, '']} />
+                        <Tooltip labelFormatter={formatReportDate} formatter={(v) => [money(v), '']} />
                         <Area type="monotone" dataKey="revenue" stroke="#f36a21" fill="url(#salesGrad)" strokeWidth={2} />
                       </AreaChart>
                     </ResponsiveContainer> : <div className="grid h-[220px] place-items-center text-sm text-slate-600">No sales trend for this period.</div>}
@@ -209,7 +289,7 @@ const ReportsView = () => {
                         <Pie data={channelData} dataKey="value" nameKey="name" cx="50%" cy="50%" innerRadius={50} outerRadius={80} paddingAngle={3}>
                           {channelData.map((_, i) => <Cell key={i} fill={COLORS[i % COLORS.length]} />)}
                         </Pie>
-                        <Tooltip /> <Legend />
+                        <Tooltip formatter={money} /> <Legend />
                       </PieChart>
                     </ResponsiveContainer>
                   ) : (
@@ -223,36 +303,31 @@ const ReportsView = () => {
           {/* Products Tab */}
           {tab === 'products' && (
             <div className="space-y-4">
-              <ChartCard title="Top Selling Products">
-                {topProducts.length > 0 ? (
-                  <ResponsiveContainer width="100%" height={350}>
-                    <BarChart data={topProducts.slice(0, 10)} layout="vertical">
-                      <CartesianGrid strokeDasharray="3 3" stroke="#f3f4f6" />
-                      <XAxis type="number" tick={{ fontSize: 10 }} stroke="#9ca3af" />
-                      <YAxis dataKey="name" type="category" tick={{ fontSize: 10 }} stroke="#9ca3af" width={120} />
-                      <Tooltip formatter={(v) => [v, 'Units Sold']} />
-                      <Bar dataKey="quantity_sold" fill="#f36a21" radius={[0, 4, 4, 0]} />
-                    </BarChart>
-                  </ResponsiveContainer>
-                ) : <EmptyState title="No product sales in this period" description="Try a longer date range to see product performance." />}
-              </ChartCard>
+              <ProductPerformance key={range + appliedStart + appliedEnd} products={topProducts} />
+
             </div>
           )}
 
           {/* Inventory Tab */}
           {tab === 'inventory' && (
             <div className="space-y-4">
-              {stockReport?.overview?.total_inventory_value != null && <p className="text-sm text-slate-700">Current inventory value <strong>{pesos.format(stockReport.overview.total_inventory_value)}</strong></p>}
-              <ChartCard title="Stock Level Distribution">
+              <div className="flex flex-wrap gap-4 rounded-xl border bg-white p-4">
+                <p>Total Inventory Cost Value <strong>{money(stockReport?.overview?.total_inventory_value)}</strong></p>
+                <p>Potential Retail Value <strong>{money(stockReport?.overview?.potential_revenue)}</strong></p>
+              </div>
+              <ReportTable title="Low stock / Out of stock" headings={['Product','SKU','Category','Current stock','Reorder level','Status']}
+                rows={(stockReport?.low_stock || []).map(p => [p.name,p.sku,p.category,p.stock,p.threshold,p.stock ? 'Low stock' : 'Out of stock'])} />
+              <ChartCard title="Stock by category">
                 {stockLevels.length > 0 ? (
-                  <ResponsiveContainer width="100%" height={300}>
-                    <BarChart data={stockLevels.slice(0, 20)}>
+                  <ResponsiveContainer width="100%" height={Math.max(300, stockLevels.length * 52 + 80)}>
+                    <BarChart data={stockLevels} layout="vertical">
                       <CartesianGrid strokeDasharray="3 3" stroke="#f3f4f6" />
-                      <XAxis dataKey="category" tick={{ fontSize: 9 }} stroke="#9ca3af" angle={-45} textAnchor="end" height={80} />
-                      <YAxis tick={{ fontSize: 10 }} stroke="#9ca3af" />
+                      <XAxis type="number" allowDecimals={false} />
+                      <YAxis type="category" dataKey="category" width={120} tick={{ fontSize: 11 }} interval={0} />
                       <Tooltip />
-                      <Bar dataKey="total_stock" fill="#111c3d" radius={[4, 4, 0, 0]} name="Stock" />
-                      <Bar dataKey="low_stock_items" fill="#f59e0b" radius={[4, 4, 0, 0]} name="Low-stock items" />
+                      <Bar dataKey="total_stock" fill="#111c3d" radius={[4, 4, 0, 0]} name="Stock units" />
+                      <Bar dataKey="low_stock_items" fill="#f59e0b" radius={[4, 4, 0, 0]} name="Low / out-of-stock products" />
+                      <Legend />
                     </BarChart>
                   </ResponsiveContainer>
                 ) : (
@@ -265,57 +340,23 @@ const ReportsView = () => {
           {/* Financial Tab */}
           {tab === 'financial' && (
             <div className="space-y-4">
-              <div className="ops-inline-kpis">
-                {[
-                  { label: 'Gross Revenue', value: `₱${(profitReport?.total_revenue ?? salesReport?.total_revenue ?? 0).toLocaleString()}` },
-                  { label: profitReport?.profit_exact ? 'Total Cost' : 'Total Cost (incomplete)', value: profitReport?.profit_exact ? `₱${Number(profitReport.total_cost).toLocaleString()}` : 'Not computable' },
-                  { label: profitReport?.profit_exact ? 'Net Profit' : 'Net Profit (incomplete)', value: profitReport?.profit_exact ? `₱${Number(profitReport.net_profit).toLocaleString()}` : 'Not computable' },
-                  { label: 'Margin', value: profitReport?.profit_exact ? `${Number(profitReport.profit_margin).toFixed(1)}%` : 'Not computable' },
-                ].map((kpi, i) => (
-                  <div key={i} className="bg-white rounded-xl border border-slate-200 p-4">
-                    <p className="text-xs text-gray-400 mb-1">{kpi.label}</p>
-                    <p className="text-lg font-bold text-white">{kpi.value}</p>
-                  </div>
-                ))}
-              </div>
-
-              {/* Profit & Loss Breakdown */}
-              <div className="bg-white rounded-xl border border-slate-200 p-5">
-                <div className="flex items-center gap-2 mb-4">
-                  <DollarSign size={16} className="text-red-500" />
-                  <h3 className="font-semibold text-sm text-white">Profit & Loss Statement</h3>
-                </div>
-                <div className="space-y-3">
-                  <div className="flex items-center justify-between py-2 border-b border-slate-200">
-                    <span className="text-sm text-gray-600">Gross Revenue (Sales)</span>
-                    <span className="text-sm font-semibold text-white">₱{(profitReport?.total_revenue ?? salesReport?.total_revenue ?? 0).toLocaleString()}</span>
-                  </div>
-                  <div className="flex items-center justify-between py-2 border-b border-slate-200">
-                    <span className="text-sm text-gray-600">Cost of Goods Sold (Buying Price)</span>
-                    <span className="text-sm font-semibold text-red-500">{profitReport?.profit_exact ? `- ₱${Number(profitReport.total_cost).toLocaleString()}` : 'Historical COGS missing'}</span>
-                  </div>
-                  <div className="flex items-center justify-between py-2 border-b border-dashed border-slate-200">
-                    <span className="text-sm font-medium text-gray-700">Gross Profit</span>
-                    <span className="text-sm font-bold text-white">{profitReport?.profit_exact ? `₱${Number(profitReport.gross_profit).toLocaleString()}` : 'Not computable'}</span>
-                  </div>
-                  <div className="flex items-center justify-between py-3 bg-red-500/10 rounded-lg px-3 -mx-1">
-                    <span className="text-sm font-bold text-orange-700">Net Profit</span>
-                    <span className="text-lg font-bold text-orange-600">{profitReport?.profit_exact ? `₱${Number(profitReport.net_profit).toLocaleString()}` : 'Not computable'}</span>
-                  </div>
-                  <div className="flex items-center justify-between py-2">
-                    <span className="text-sm text-gray-600">Profit Margin</span>
-                    <span className={`text-sm font-bold ${Number(profitReport?.profit_margin || 0) >= 0 ? 'text-green-600' : 'text-red-600'}`}>{profitReport?.profit_exact ? `${Number(profitReport.profit_margin).toFixed(1)}%` : 'Not computable'}</span>
-                  </div>
-                </div>
-              </div>
-
-              <ChartCard title="Daily revenue">
+              <ReportTable title="Financial summary" headings={['Metric','Amount']} rows={[
+                ['Gross Revenue', money(profitReport?.gross_revenue)],
+                ['Discounts', money(profitReport?.total_discounts)],
+                ['Settled refunds', money(profitReport?.refunds)],
+                ['Net Revenue', money(profitReport?.net_revenue)],
+                ['Cost of goods sold (COGS)', money(profitReport?.total_cost)],
+                ['Gross Profit', money(profitReport?.gross_profit)],
+                ['Gross margin', percent(profitReport?.profit_margin)],
+              ]} />
+              <p className="text-sm text-slate-600">Based on orders placed in this period, including subsequent refunds and returned units. Missing historical costs make profit unavailable.</p>
+              <ChartCard title="Daily sales before refunds">
                 <ResponsiveContainer width="100%" height={300}>
                   <BarChart data={salesTrend}>
                     <CartesianGrid strokeDasharray="3 3" stroke="#f3f4f6" />
                     <XAxis dataKey="date" tickFormatter={formatReportDate} tick={{ fontSize: 10 }} stroke="#9ca3af" />
                     <YAxis tick={{ fontSize: 10 }} stroke="#9ca3af" />
-                    <Tooltip labelFormatter={formatReportDate} formatter={(v) => [`₱${Number(v).toLocaleString()}`, '']} />
+                    <Tooltip labelFormatter={formatReportDate} formatter={(v) => [money(v), '']} />
                     <Bar dataKey="revenue" fill="#f36a21" name="Revenue" radius={[4, 4, 0, 0]} />
                   </BarChart>
                 </ResponsiveContainer>
@@ -332,12 +373,12 @@ const ReportsView = () => {
                   ['Net POS revenue', pesos.format(posReport?.total_revenue || 0)],
                   ['Voided sales', posReport?.voided_sales || 0],
                   ['Settled refunds', pesos.format(posReport?.refunded_amount || 0)],
-                  ...Object.entries(posReport?.payment_totals || {}).map(([method, amount]) => [`Net ${method}`, pesos.format(amount)]),
+                  ...Object.entries(posReport?.payment_totals || {}).map(([method, amount]) => [`Net ${methodLabel(method)}`, pesos.format(amount)]),
                 ].map(([label, value]) => <div key={label} className="rounded-xl border border-slate-200 bg-white p-4"><p className="text-xs text-gray-400">{label}</p><p className="mt-1 text-xl font-bold text-white">{value}</p></div>)}
               </div>
               <ChartCard title="POS transactions">
                 <div tabIndex={0} className="overflow-x-auto">
-                  <table className="w-full min-w-[620px] text-sm"><thead><tr className="border-b border-slate-200 text-left text-xs text-gray-400"><th className="p-3">Receipt</th><th className="p-3">Status</th><th className="p-3">Payment</th><th className="p-3">Date</th><th className="p-3 text-right">Net amount</th></tr></thead><tbody>{(posReport?.sales || []).map((sale) => <tr key={sale.id} className="border-b border-slate-200/60"><td className="p-3 text-white">{sale.receipt_number}</td><td className="p-3 text-gray-300">{sale.voided_at ? 'voided' : sale.status}</td><td className="p-3 text-gray-300">{sale.payment_method || 'Unspecified'}</td><td className="p-3 text-gray-300">{new Date(sale.created_at).toLocaleString('en-PH', {timeZone:posReport.business_time_zone || 'Asia/Manila'})}</td><td className="p-3 text-right font-semibold text-white">{pesos.format(sale.net_amount)}</td></tr>)}</tbody></table>
+                  <table className="w-full min-w-[820px] text-sm"><thead><tr className="border-b border-slate-200 text-left text-xs text-gray-400"><th className="p-3">Receipt</th><th className="p-3">Status</th><th className="p-3">Payment method</th><th className="p-3">Cashier</th><th className="p-3">Void reason</th><th className="p-3">Date</th><th className="p-3 text-right">Net amount</th></tr></thead><tbody>{(posReport?.sales || []).map((sale) => <tr key={sale.id} className="border-b border-slate-200/60"><td className="p-3 text-white">{sale.receipt_number}</td><td className="p-3 text-gray-300">{sale.voided_at ? 'voided' : sale.status}</td><td className="p-3 text-gray-300">{methodLabel(sale.payment_method || 'Unspecified')}</td><td className="p-3">{sale.cashier_name || '-'}</td><td className="p-3">{sale.void_reason || '-'}</td><td className="p-3 text-gray-300">{new Date(sale.created_at).toLocaleString('en-PH', {timeZone:posReport.business_time_zone || 'Asia/Manila'})}</td><td className="p-3 text-right font-semibold text-white">{pesos.format(sale.net_amount)}</td></tr>)}</tbody></table>
                   {!posReport?.sales?.length && <p className="p-8 text-center text-sm text-gray-400">No valid POS transactions in this period.</p>}
                 </div>
               </ChartCard>
@@ -348,15 +389,21 @@ const ReportsView = () => {
             <div className="space-y-4">
               <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
                 {[
+                  ['Return Rate', percent(returnReport?.return_rate)],
                   ['Returns', returnReport?.total_returns || 0],
                   ['Pending', returnReport?.pending_returns || 0],
                   ['Refunds processed', returnReport?.processed_refunds || 0],
-                  ['Refunded amount', `₱${Number(returnReport?.refunded_amount || 0).toLocaleString()}`],
+                  ['Refunded amount', money(returnReport?.refunded_amount)],
                 ].map(([label, value]) => <div key={label} className="rounded-xl border border-slate-200 bg-white p-4"><p className="text-xs text-gray-400">{label}</p><p className="mt-1 text-xl font-bold text-white">{value}</p></div>)}
+              </div>
+              <p className="text-sm text-slate-600">Return rate counts delivered orders placed in the period with a received return. Activity below uses the request date.</p>
+              <div className="grid gap-4 lg:grid-cols-2">
+                <ReportTable title="Return reasons" headings={['Reason','Requests']} rows={Object.entries(returnReport?.reasons || {})} />
+                <ReportTable title="Top returned products" headings={['Product','Units']} rows={(returnReport?.top_products || []).map(p => [p.name,p.quantity])} />
               </div>
               <ChartCard title="Return and refund activity">
                 <div tabIndex={0} className="overflow-x-auto">
-                  <table className="w-full min-w-[620px] text-sm"><thead><tr className="border-b border-slate-200 text-left text-xs text-gray-400"><th className="p-3">Return</th><th className="p-3">Order</th><th className="p-3">Return status</th><th className="p-3">Refund status</th><th className="p-3 text-right">Amount</th></tr></thead><tbody>{(returnReport?.returns || []).map((item) => <tr key={item.id} className="border-b border-slate-200/60"><td className="p-3 text-white">#{item.id}</td><td className="p-3 text-gray-300">#{item.order_id}</td><td className="p-3 text-gray-300">{item.status}</td><td className="p-3 text-gray-300">{item.refund_status || 'Not processed'}</td><td className="p-3 text-right font-semibold text-white">₱{Number(item.processed_refund || item.refund_amount || 0).toLocaleString()}</td></tr>)}</tbody></table>
+                  <table className="w-full min-w-[620px] text-sm"><thead><tr className="border-b border-slate-200 text-left text-xs text-gray-400"><th className="p-3">Return</th><th className="p-3">Order</th><th className="p-3">Return status</th><th className="p-3">Refund status</th><th className="p-3 text-right">Amount</th></tr></thead><tbody>{(returnReport?.returns || []).map((item) => <tr key={item.id} className="border-b border-slate-200/60"><td className="p-3 text-white">#{item.id}</td><td className="p-3 text-gray-300">#{item.order_id}</td><td className="p-3 text-gray-300">{item.status}</td><td className="p-3 text-gray-300">{item.refund_status || 'Not processed'}</td><td className="p-3 text-right font-semibold text-white">{money(item.processed_refund || item.refund_amount)}</td></tr>)}</tbody></table>
                   {!returnReport?.returns?.length && <p className="p-8 text-center text-sm text-gray-400">No return or refund activity in this period.</p>}
                 </div>
               </ChartCard>
@@ -373,7 +420,7 @@ const ReportsView = () => {
                     <div className="w-8 h-8 rounded-full bg-red-500/10 flex items-center justify-center">
                       <Users size={16} className="text-red-500" />
                     </div>
-                    <span className="text-xs text-gray-400">Total Customers</span>
+                    <span className="text-xs text-gray-400">Active Customers</span>
                   </div>
                   <p className="text-2xl font-bold text-white">{customerActivity.total}</p>
                 </div>
@@ -382,9 +429,9 @@ const ReportsView = () => {
                     <div className="w-8 h-8 rounded-full bg-green-50 flex items-center justify-center">
                       <TrendingUp size={16} className="text-green-500" />
                     </div>
-                    <span className="text-xs text-gray-400">New This Month</span>
+                    <span className="text-xs text-gray-400">New Customers</span>
                   </div>
-                  <p className="text-2xl font-bold text-white">{customerActivity.newThisMonth}</p>
+                  <p className="text-2xl font-bold text-white">{customerActivity.newCustomers ?? 'Unavailable'}</p>
                 </div>
                 <div className="bg-white rounded-xl border border-slate-200 p-5">
                   <div className="flex items-center gap-2 mb-2">
@@ -397,6 +444,7 @@ const ReportsView = () => {
                 </div>
               </div>
 
+              <p>Repeat Customer Rate (2+ orders in period) <strong>{percent(customerActivity.repeatRate)}</strong></p>
               {/* Most Active Customers */}
               <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
                 <div className="px-5 py-4 border-b border-slate-200 flex items-center gap-2">
@@ -414,7 +462,7 @@ const ReportsView = () => {
                       <thead>
                         <tr className="bg-gray-50/80 border-b border-slate-200">
                           <th className="text-left px-4 py-3 text-xs font-medium text-gray-400">#</th>
-                          <th className="text-left px-4 py-3 text-xs font-medium text-gray-400">Customer</th>
+                          <th className="text-left px-4 py-3 text-xs font-medium text-gray-400">Customer</th><th className="text-left px-4 py-3">Preferred Channel</th>
                           <th className="text-right px-4 py-3 text-xs font-medium text-gray-400">Orders</th>
                           <th className="text-right px-4 py-3 text-xs font-medium text-gray-400">Total Spent</th>
                         </tr>
@@ -431,10 +479,11 @@ const ReportsView = () => {
                                 <span className="font-medium text-white">{customer.name}</span>
                               </div>
                             </td>
+                            <td className="px-4 py-3">{customer.preferred_channel}</td>
                             <td className="px-4 py-3 text-right">
                               <span className="px-2 py-0.5 bg-orange-50 text-orange-800 text-xs font-semibold rounded-full">{customer.orders}</span>
                             </td>
-                            <td className="px-4 py-3 text-right font-semibold text-white">₱{customer.total.toLocaleString()}</td>
+                            <td className="px-4 py-3 text-right font-semibold text-white">{money(customer.total)}</td>
                           </tr>
                         ))}
                       </tbody>

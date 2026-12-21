@@ -39,7 +39,7 @@ const oauthIdentity = {
   profileImageUrl: 'https://lh3.googleusercontent.com/session-test',
 };
 
-const makeClient = () => {
+const makeClient = (account = customer, linked = false) => {
   const calls = [];
   let identityLinked = false;
   let sessionInserted = false;
@@ -49,8 +49,9 @@ const makeClient = () => {
       calls.push({ sql: source, params });
       if (['BEGIN', 'COMMIT', 'ROLLBACK'].includes(source.trim())) return { rows: [] };
       if (source.includes('pg_advisory_xact_lock')) return { rows: [] };
-      if (source.includes('FROM user_oauth_accounts oauth')) return { rows: [] };
-      if (source.includes('WHERE LOWER(email) = $1')) return { rows: [{ ...customer }] };
+      if (source.includes('FROM user_oauth_accounts oauth')) return { rows: linked ? [account] : [] };
+      if (source.includes('WHERE LOWER(email) = $1')) return { rows: [{ ...account }] };
+      if (source.includes('UPDATE user_oauth_accounts')) return { rows: [] };
       if (source.includes('INSERT INTO user_oauth_accounts')) {
         identityLinked = true;
         return { rows: [], rowCount: 1 };
@@ -101,6 +102,27 @@ const makeResponse = () => ({
   redirect(url) { this.redirectUrl = url; return this; },
   clearCookie(name, options) { this.clearedCookie = { name, options }; },
 });
+
+for (const [kind, fields] of [
+  ['temporary', { locked_until: new Date(Date.now() + 600000) }],
+  ['permanent', { login_lock_stage: 3, login_security_locked_at: new Date() }],
+]) {
+  for (const linked of [true, false]) {
+    test(`Google rejects a ${kind} lock for a ${linked ? 'linked' : 'matching email'} account`, async () => {
+      const fixture = makeClient({ ...customer, ...fields }, linked);
+      mock.method(pool, 'connect', async () => fixture.client);
+      mock.method(pool, 'query', async () => ({ rows: [] }));
+      const session = makeSession();
+      const response = makeResponse();
+      await googleOAuthCallback({ oauthUser: oauthIdentity, session, headers: {} }, response);
+      assert.match(response.redirectUrl, /status=failed&reason=account_locked/);
+      assert.equal(fixture.sessionInserted(), false);
+      assert.equal(fixture.identityLinked(), false);
+      assert.equal(session.auth, undefined);
+      assert.ok(fixture.calls.some(({ sql }) => sql === 'ROLLBACK'));
+    });
+  }
+}
 
 test('Google callback creates the normal cookie session; protected routes and logout use it', async () => {
   const fixture = makeClient();

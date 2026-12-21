@@ -21,13 +21,20 @@ export const recordPasswordFailure = async (email, policy) => {
     FROM users WHERE LOWER(email) = LOWER($1)`, [email])).rows[0];
 };
 
+export const loginLock = (user, now = Date.now()) => {
+  if (user?.login_security_locked_at || user?.login_lock_stage >= 3) return { recoveryRequired: true };
+  const seconds = Math.ceil((new Date(user?.locked_until).getTime() - now) / 1000);
+  return seconds > 0 ? { seconds } : null;
+};
+
 export const loginLockResponse = (res, user, now = Date.now()) => {
-  if (user?.login_security_locked_at || user?.login_lock_stage >= 3) {
+  const lock = loginLock(user, now);
+  if (!lock) return false;
+  if (lock.recoveryRequired) {
     return res.status(429).json({ code: 'ACCOUNT_RECOVERY_REQUIRED',
       message: 'Sign-in is temporarily disabled. Reset your password or contact support to restore access.' });
   }
-  const seconds = Math.ceil((new Date(user?.locked_until).getTime() - now) / 1000);
-  if (!(seconds > 0)) return false;
+  const { seconds } = lock;
   res.set('Retry-After', String(seconds));
   return res.status(429).json({ code: 'ACCOUNT_TEMPORARILY_LOCKED', retry_after_seconds: seconds,
     message: 'Too many failed sign-in attempts. Please wait before trying again.' });
