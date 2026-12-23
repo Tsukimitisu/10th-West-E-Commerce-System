@@ -1,5 +1,5 @@
 import { getSessionTtlMs } from '../services/sessionLifetime.js';
-import { recordPasswordFailure, loginLockResponse } from '../services/loginLockout.js';
+import { recordPasswordFailure, loginLock, loginLockResponse } from '../services/loginLockout.js';
 import { securityPolicy, passwordPolicyError, policyUser } from '../services/securityPolicy.js';
 import pool from '../config/database.js';
 import bcrypt from 'bcryptjs';
@@ -365,13 +365,17 @@ const persistSession = async (client, user, ipAddress, userAgent, twoFactorVerif
   const tokenHash = hashToken(token);
   const expiresAt = getSessionExpiresAt(policy);
 
-  await client.query(
+  // Serialize issuance with locks acquired after the initial credential check.
+  const inserted = await client.query(
     `INSERT INTO sessions (user_id, token_hash, ip_address, user_agent, expires_at)
-     VALUES ($1, $2, $3, $4, $5)`,
+     SELECT id, $2, $3, $4, $5 FROM users
+     WHERE id = $1 AND login_security_locked_at IS NULL AND login_lock_stage < 3
+       AND (locked_until IS NULL OR locked_until <= NOW())
+     FOR UPDATE`,
     [user.id, tokenHash, ipAddress, userAgent, expiresAt]
   );
 
-  return token;
+  return inserted.rowCount === 0 ? null : token;
 };
 
 const deliverAccountVerificationEmail = async ({ email, name, token, userId, requestId }) => {
@@ -480,6 +484,7 @@ const completeSecondFactorSession = async (req, user) => {
     || (req.headers?.authorization ? hashToken(req.headers.authorization.replace(/^Bearer\s+/i, '')) : null);
   if (!await resetLoginState(user)) return false;
   const token = await persistSession(pool, user, req.clientIp, req.clientUa, true);
+  if (!token) return false;
   await prepareAuthenticatedSession(req, user, token, { strict: true });
   if (previousHash) await pool.query('UPDATE sessions SET is_active = false WHERE token_hash = $1', [previousHash]);
   return true;
@@ -929,6 +934,7 @@ export const login = async (req, res) => {
 
     if (!await resetLoginState(user)) return invalidCredentials(res);
     const token = await persistSession(pool, user, ipAddress, userAgent, Boolean(user.two_factor_enabled));
+    if (!token) return invalidCredentials(res);
     await prepareAuthenticatedSession(req, user, token);
 
     // Post-login bookkeeping must not block a valid authentication response.
@@ -1464,6 +1470,7 @@ export const googleOAuthCallback = async (req, res) => {
     console.info('GOOGLE_USER_LINK_SUCCESS', { user_id_present: Boolean(user?.id), role: user?.role || null });
     console.info('GOOGLE_SESSION_SAVE_START');
     sessionToken = await persistSession(client, user, ipAddress, userAgent);
+    if (!sessionToken) throw Object.assign(new Error('Account locked'), { code: 'OAUTH_ACCOUNT_LOCKED' });
 
     await client.query('COMMIT');
     transactionCommitted = true;
@@ -1551,6 +1558,7 @@ export const facebookOAuthCallback = async (req, res) => {
 
     console.info('FACEBOOK_SESSION_SAVE_START');
     sessionToken = await persistSession(client, user, ipAddress, userAgent);
+    if (!sessionToken) throw Object.assign(new Error('Account locked'), { code: 'OAUTH_ACCOUNT_LOCKED' });
     await client.query('COMMIT');
     transactionCommitted = true;
 
@@ -1708,14 +1716,9 @@ export const exchangeOAuthCode = async (req, res) => {
     }
 
     const user = userResult.rows[0];
-    const token = signToken(user, await securityPolicy.get());
-    const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
-
-    await pool.query(
-      `INSERT INTO sessions (user_id, token_hash, ip_address, user_agent, expires_at)
-       VALUES ($1, $2, $3, $4, $5)`,
-      [user.id, tokenHash, ip, ua, getSessionExpiresAt(await securityPolicy.get())]
-    );
+    if (loginLockResponse(res, user)) return;
+    const token = await persistSession(pool, user, ip, ua);
+    if (!token) return invalidCredentials(res);
 
     await prepareAuthenticatedSession(req, user, token);
 
@@ -2006,7 +2009,7 @@ export const verifyEmailToken = async (req, res) => {
     const result = await client.query(
       `SELECT id, name, email, role, phone, avatar, store_credit, is_active,
               two_factor_enabled, oauth_provider, last_login, email_verified,
-              email_verification_expires
+              email_verification_expires, locked_until, login_lock_stage, login_security_locked_at
        FROM users
        WHERE email_verification_token = $1
        FOR UPDATE`,
@@ -2093,6 +2096,12 @@ export const verifyEmailToken = async (req, res) => {
       });
     }
 
+    const checkedAt = Date.now();
+    if (loginLock(user, checkedAt)) {
+      await client.query('ROLLBACK');
+      return loginLockResponse(res, user, checkedAt);
+    }
+
     const updatedUserResult = await client.query(
       `UPDATE users
        SET email_verified = true,
@@ -2108,6 +2117,10 @@ export const verifyEmailToken = async (req, res) => {
 
     const updatedUser = updatedUserResult.rows[0];
     const sessionToken = await persistSession(client, updatedUser, ipAddress, userAgent);
+    if (!sessionToken) {
+      await client.query('ROLLBACK');
+      return invalidCredentials(res);
+    }
 
     await client.query('COMMIT');
     await prepareAuthenticatedSession(req, updatedUser, sessionToken);

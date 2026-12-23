@@ -36,6 +36,7 @@ const fixture = async (settings = {}) => {
   const queries = [], sessions = new Map();
   mock.method(pool, 'query', async (sql, args = []) => {
     queries.push({ sql, args });
+    if (sql.includes('UPDATE oauth_codes')) return { rows: [{ user_id: user.id }] };
     if (sql.includes('FROM system_settings')) return { rows: Object.entries(settings).map(([key, value]) => ({ key, value })) };
     if (sql.includes('JOIN sessions s')) {
       assert.match(sql, /COALESCE\(s.explicitly_refreshed_at,s.created_at\) > NOW\(\)-make_interval\(mins => \$3\)/);
@@ -47,8 +48,8 @@ const fixture = async (settings = {}) => {
       assert.match(sql, /COALESCE\(explicitly_refreshed_at,created_at\) > NOW\(\)-make_interval\(mins => \$3\)/);
       return { rows: row && row.active && row.created > Date.now() - args[2] * 60000 ? [{ id: 1,created_at:new Date(row.created),last_active:new Date(row.created),expires_at:new Date(row.created+args[2]*60000) }] : [] };
     }
-    if (sql.includes('FROM users')) return { rows: [{ ...user }] };
     if (sql.includes('INSERT INTO sessions')) { sessions.set(args[1], { active: true, created: Date.now() }); return { rows: [], rowCount: 1 }; }
+    if (sql.includes('FROM users')) return { rows: [{ ...user }] };
     if (sql.includes('UPDATE sessions SET is_active')) { if (sessions.has(args[0])) sessions.get(args[0]).active = false; return { rows: [], rowCount: 1 }; }
     if (sql.includes('UPDATE users SET\n    login_attempts')) {
       assert.match(sql, /locked_until IS NULL OR locked_until <= NOW/);
@@ -91,6 +92,41 @@ test('correct password cannot bypass a stored lock even with no failed attempts'
     assert.equal(f.sessions.size, 0);
   }
 });
+
+for (const [code, lock] of [
+  ['ACCOUNT_TEMPORARILY_LOCKED', { locked_until: new Date(Date.now() + 600000) }],
+  ['ACCOUNT_RECOVERY_REQUIRED', { login_lock_stage: 3 }],
+]) {
+  test(`OAuth code exchange rejects ${code} after code issuance`, async () => {
+    const f = await fixture();
+    Object.assign(f.user, lock);
+    const req = { ...f.request(), body: { code: 'one-time-code' } };
+    const res = response();
+    await auth.exchangeOAuthCode(req, res);
+    assert.equal(res.statusCode, 429);
+    assert.equal(res.body.code, code);
+    assert.equal(f.sessions.size, 0);
+    assert.equal(req.session.auth, undefined);
+  });
+
+  test(`email verification cannot sign in an account with ${code}`, async () => {
+    const f = await fixture();
+    const calls = [];
+    mock.method(pool, 'connect', async () => ({
+      async query(sql) {
+        calls.push(sql);
+        return { rows: [{ ...f.user, ...lock, email_verified: false, email_verification_expires: new Date(Date.now() + 60000) }] };
+      },
+      release() {},
+    }));
+    const res = { ...response(), setTimeout() {} };
+    await auth.verifyEmailToken({ ...f.request(), validatedData: { token: 'a'.repeat(64) } }, res);
+    assert.equal(res.statusCode, 429);
+    assert.equal(res.body.code, code);
+    assert.ok(calls.includes('ROLLBACK'));
+    assert.ok(!calls.some(sql => /UPDATE users|INSERT INTO sessions/.test(sql)));
+  });
+}
 
 test('saved lockout threshold/duration apply; attempts below threshold remain unlocked and lock expires', async () => {
   const f = await fixture({ max_login_attempts: '2', lockout_duration_minutes: '7' });
